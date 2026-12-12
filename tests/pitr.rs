@@ -247,3 +247,36 @@ async fn concurrent_commits_restore_an_exact_prefix_of_whole_transactions() {
 	}
 	db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn failed_publication_stops_writes_until_primary_recovery_confirms_the_group() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path();
+	let archive = root.join("archive");
+	let opts = options(&root.join("live")).with_wal_archive(&archive);
+	let db = TreeBuilder::with_options(opts.clone()).build().unwrap();
+	let first = archive.join("00000000000000000000.skwal");
+	std::fs::write(&first, b"do not replace").unwrap();
+	let mut t = db.begin().unwrap();
+	t.set(b"candidate", b"value").unwrap();
+	assert!(matches!(t.commit().await, Err(surrealkv::Error::DatabaseStopped(_))));
+	assert!(db.is_stopped());
+	assert_eq!(db.visible_sequence(), 0);
+	assert_eq!(std::fs::read(&first).unwrap(), b"do not replace");
+	let mut next = db.begin().unwrap();
+	next.set(b"later", b"never").unwrap();
+	assert!(next.commit().await.is_err());
+	db.close().await.unwrap();
+	std::fs::remove_file(first).unwrap();
+	let reopened = TreeBuilder::with_options(opts).build().unwrap();
+	assert_eq!(reopened.visible_sequence(), 1);
+	let copy = options(&root.join("copy"));
+	recover_to(&archive, copy.clone(), 1).unwrap();
+	let restored = TreeBuilder::with_options(copy).build().unwrap();
+	for tree in [&reopened, &restored] {
+		let t = tree.begin().unwrap();
+		assert_eq!(t.get(b"candidate").unwrap().unwrap(), b"value");
+		assert_eq!(t.get(b"later").unwrap(), None);
+		tree.close().await.unwrap();
+	}
+}

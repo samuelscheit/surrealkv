@@ -2977,6 +2977,12 @@ impl Core {
 			let _ = handle.await;
 		}
 
+		// The flusher is the last archive writer. Release the archive before a
+		// failed value-log close can release the database lock and return early.
+		if let Some(archive) = self.inner.archive.get() {
+			archive.close()?;
+		}
+
 		// Step 2: Signal write stall controller - wake any stalled writers
 		self.write_stall.signal_shutdown();
 		tracing::debug!("Write stall shutdown signal sent");
@@ -3119,9 +3125,6 @@ impl Core {
 		})?;
 		tracing::debug!("Directory sync complete");
 
-		if let Some(archive) = self.inner.archive.get() {
-			archive.close()?;
-		}
 		// Step 7: Release the database lock
 		let mut lockfile = self.inner.lockfile.lock()?;
 		lockfile.release()?;
