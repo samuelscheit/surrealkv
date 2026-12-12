@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use surrealkv::{recover_to, IsolationLevel, Options, TreeBuilder};
+use surrealkv::{recover_to, recover_to_checkpoint, IsolationLevel, Options, TreeBuilder};
 
 fn options(path: &Path) -> Options {
 	Options::default()
@@ -218,6 +218,7 @@ async fn concurrent_commits_restore_an_exact_prefix_of_whole_transactions() {
 	let archive = root.join("archive");
 	let opts = Options::default().with_path(root.join("live")).with_wal_archive(&archive);
 	let db = TreeBuilder::with_options(opts).build().unwrap();
+	let mut checkpoints = vec![db.archive_checkpoint().unwrap()];
 	let mut tasks = tokio::task::JoinSet::new();
 	for i in 0..32u8 {
 		let mut t = db.begin().unwrap();
@@ -229,6 +230,13 @@ async fn concurrent_commits_restore_an_exact_prefix_of_whole_transactions() {
 	}
 	while let Some(done) = tasks.join_next().await {
 		done.unwrap();
+		checkpoints.push(db.archive_checkpoint().unwrap());
+	}
+	assert!(checkpoints.windows(2).all(|pair| pair[0].seq <= pair[1].seq));
+	checkpoints.dedup();
+	for checkpoint in checkpoints {
+		let out = Options::default().with_path(root.join(format!("snapshot-{}", checkpoint.seq)));
+		recover_to_checkpoint(&archive, out, &checkpoint).unwrap();
 	}
 	assert_eq!(db.visible_sequence(), 64);
 	for end in [2, 32, 62, 64] {
@@ -297,7 +305,7 @@ fn copy_tree(from: &Path, to: &Path) {
 #[tokio::test]
 async fn equal_length_forks_fail_for_sealed_and_pending_groups() {
 	let root = tempfile::tempdir().unwrap();
-	let path = |name| root.path().join(name);
+	let path = |name: &str| root.path().join(name);
 	let a = options(&path("a")).with_wal_archive(path("archive-a"));
 	let b = options(&path("b")).with_wal_archive(path("archive-b"));
 	let db = TreeBuilder::with_options(a.clone()).build().unwrap();
@@ -307,14 +315,40 @@ async fn equal_length_forks_fail_for_sealed_and_pending_groups() {
 	db.close().await.unwrap();
 	copy_tree(&a.path, &b.path);
 	copy_tree(&path("archive-a"), &path("archive-b"));
+	let mut checkpoints = Vec::new();
 	for (opts, value) in [(a.clone(), 42), (b.clone(), 43)] {
 		let db = TreeBuilder::with_options(opts).build().unwrap();
 		let mut txn = db.begin().unwrap();
 		txn.set_at(b"k", vec![value; 4096], 2).unwrap();
 		txn.commit().await.unwrap();
 		assert_eq!(db.visible_sequence(), 2);
+		checkpoints.push(db.archive_checkpoint().unwrap());
 		db.close().await.unwrap();
 	}
+	let [left, right] = checkpoints[..] else {
+		unreachable!()
+	};
+	assert_eq!(left.timeline_id, right.timeline_id);
+	assert_eq!(left.seq, right.seq);
+	assert_ne!(left.chain_digest, right.chain_digest);
+	let first = "00000000000000000001.skwal";
+	copy_tree(&path("archive-a"), &path("swap"));
+	std::fs::copy(path("archive-b").join(first), path("swap").join(first)).unwrap();
+	// A coherent alternative history passes an internal checksum check.
+	recover_to(path("swap"), options(&path("trusted")), 2).unwrap();
+	recover_to_checkpoint(path("swap"), options(&path("right")), &right).unwrap();
+	let reject = |archive: &str, checkpoint| {
+		assert!(
+			recover_to_checkpoint(path(archive), options(&path("rejected")), &checkpoint).is_err()
+		);
+		assert!(!path("rejected").exists());
+		assert!(!std::fs::read_dir(root.path()).unwrap().any(|e| e
+			.unwrap()
+			.file_name()
+			.to_string_lossy()
+			.starts_with(".skv-restore-")));
+	};
+	reject("swap", left);
 	let wrong = a.clone().with_wal_archive(path("archive-b"));
 	assert!(TreeBuilder::with_options(wrong.clone()).build().is_err());
 	let pending = path("archive-b/PENDING");
@@ -328,11 +362,15 @@ async fn equal_length_forks_fail_for_sealed_and_pending_groups() {
 		let mut txn = db.begin().unwrap();
 		txn.set_at(b"suffix", b"same", 3).unwrap();
 		txn.commit().await.unwrap();
+		checkpoints.push(db.archive_checkpoint().unwrap());
 		db.close().await.unwrap();
 	}
 	assert!(TreeBuilder::with_options(wrong).build().is_err());
+	reject("archive-b", checkpoints[2]);
+	recover_to_checkpoint(path("archive-a"), options(&path("good")), &checkpoints[2]).unwrap();
 	let suffix = "00000000000000000002.skwal";
 	std::fs::copy(path("archive-a").join(suffix), path("archive-b").join(suffix)).unwrap();
+	reject("archive-b", checkpoints[2]);
 	assert!(recover_to(path("archive-b"), options(&path("spliced")), 3).is_err());
 	assert!(!path("spliced").exists());
 	let db = TreeBuilder::with_options(a).build().unwrap();
@@ -365,7 +403,7 @@ async fn restore_flushes_small_arenas_before_open_and_preserves_a_prefix() {
 	db.close().await.unwrap();
 	let out = options(&root.path().join("restored")).with_max_memtable_size(4096);
 	recover_to(&archive, out.clone(), 60).unwrap();
-	assert!(std::fs::read_dir(out.path.join("sstables")).unwrap().count() > 2);
+	assert_eq!(std::fs::read_dir(out.path.join("sstables")).unwrap().count(), 1);
 	assert_eq!(std::fs::read_dir(out.path.join("vlog")).unwrap().count(), 0);
 	let db = TreeBuilder::with_options(out.clone()).build().unwrap();
 	assert_eq!(db.recovery_report().records_replayed, 0);
@@ -406,4 +444,97 @@ async fn restore_flushes_small_arenas_before_open_and_preserves_a_prefix() {
 		.file_name()
 		.to_string_lossy()
 		.starts_with(".skv-restore-")));
+}
+
+#[test]
+fn restore_under_low_descriptor_limit() {
+	let status = Command::new("sh")
+		.args(["-c", r#"ulimit -n 64 && exec "$0" --exact limited_restore_child --nocapture"#])
+		.arg(std::env::current_exe().unwrap())
+		.env("SKV_LIMITED_RESTORE", "1")
+		.status()
+		.unwrap();
+	assert!(status.success(), "{status}");
+}
+
+#[tokio::test]
+async fn limited_restore_child() {
+	use surrealkv::LSMIterator;
+	if std::env::var_os("SKV_LIMITED_RESTORE").is_none() {
+		return;
+	}
+	let root = tempfile::tempdir().unwrap();
+	let archive = root.path().join("archive");
+	let live = options(&root.path().join("live")).with_wal_archive(&archive);
+	let db = TreeBuilder::with_options(live).build().unwrap();
+	// Every batch exceeds half of a fresh 4 KiB arena even without entry overhead.
+	const COUNT: u64 = 257;
+	let value = |i: u64| {
+		let mut bytes = vec![i as u8; 2200];
+		bytes[..8].copy_from_slice(&i.to_be_bytes());
+		bytes
+	};
+	for i in 1..=COUNT {
+		let mut txn = db.begin().unwrap();
+		txn.set_at(b"k", value(i), i).unwrap();
+		if i % 2 == 1 {
+			txn.set_at(b"row", &i.to_be_bytes(), i).unwrap();
+			txn.set_at(format!("pair-{i:03}").as_bytes(), b"old", i).unwrap();
+		} else {
+			txn.delete_range(b"r", b"s").unwrap();
+			let start = format!("pair-{:03}", i - 1);
+			let stop = format!("pair-{i:03}");
+			txn.delete_range(start.as_bytes(), stop.as_bytes()).unwrap();
+		}
+		if i == 1 {
+			txn.set_at(b"removed", b"hidden", 1).unwrap();
+			txn.set_at(b"s", b"exclusive", 1).unwrap();
+		}
+		txn.commit().await.unwrap();
+	}
+	let checkpoint = db.archive_checkpoint().unwrap();
+	let end = checkpoint.seq;
+	assert_eq!(end, COUNT * 3 + 2);
+	db.close().await.unwrap();
+	drop(db);
+	let out = options(&root.path().join("copy")).with_max_memtable_size(4096);
+	recover_to_checkpoint(&archive, out.clone(), &checkpoint).unwrap();
+	assert_eq!(std::fs::read_dir(out.path.join("sstables")).unwrap().count(), 1);
+	for round in 0..=1 {
+		let db = TreeBuilder::with_options(out.clone()).build().unwrap();
+		assert_eq!(db.visible_sequence(), end + round);
+		{
+			let txn = db.begin().unwrap();
+			assert_eq!(txn.get(b"k").unwrap(), Some(value(COUNT)));
+			assert_eq!(txn.get(b"removed").unwrap(), None);
+			assert_eq!(txn.get(b"s").unwrap().unwrap(), b"exclusive");
+			assert_eq!(txn.get(b"row").unwrap().unwrap(), COUNT.to_be_bytes());
+			for i in (1..=COUNT).step_by(2) {
+				let key = format!("pair-{i:03}");
+				assert_eq!(
+					txn.get(key.as_bytes()).unwrap(),
+					(i == COUNT).then(|| b"old".to_vec()),
+					"{key}"
+				);
+			}
+			assert_eq!(
+				txn.get(b"next").unwrap(),
+				(round == 1).then(|| 0u64.to_be_bytes().to_vec())
+			);
+			for i in [1, 8, 63, 64, 128, 256, COUNT] {
+				assert_eq!(txn.get_at(b"k", i).unwrap(), Some(value(i)));
+			}
+			let mut versions = txn.history(b"k", b"l").unwrap();
+			assert!(versions.seek_first().unwrap());
+			for i in (1..=COUNT).rev() {
+				assert_eq!(versions.key().timestamp(), i);
+				assert_eq!(versions.value().unwrap(), value(i));
+				assert_eq!(versions.next().unwrap(), i > 1);
+			}
+		}
+		let mut txn = db.begin().unwrap();
+		txn.set(b"next", &round.to_be_bytes()).unwrap();
+		txn.commit().await.unwrap();
+		db.close().await.unwrap();
+	}
 }

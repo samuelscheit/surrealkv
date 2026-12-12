@@ -1,9 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
+use super::replay::{segment as replay_segment, SegmentTables};
 use crate::batch::Batch;
 use crate::error::{Error, Result};
-use crate::memtable::MemTable;
 use crate::vfs::Fs;
 use crate::wal::manager::Wal;
 use crate::wal::reader::{Reader, Reporter};
@@ -87,82 +86,14 @@ impl Reporter for DefaultReporter {
 	}
 }
 
-/// WAL open retains the completed tables with their segment tags. Archive
-/// restore instead writes each one immediately, using the same arena policy.
-pub(crate) fn apply_batch_with_oversized_fallback(
-	current_memtable: Arc<MemTable>,
-	batch: &Batch,
-	arena_size: usize,
-	segment_id: u64,
-	memtables: &mut Vec<(Arc<MemTable>, bool, u64)>,
-) -> Result<Arc<MemTable>> {
-	let mut current = current_memtable;
-	replay_batch(&mut current, batch, arena_size, |table, oversized| {
-		memtables.push((table, oversized, segment_id));
-		Ok(())
-	})?;
-	Ok(current)
-}
-
-/// Retry a batch on a fresh arena only if the previous one was nonempty.
-/// A batch too big even then gets its own arena and is emitted immediately.
-pub(crate) fn replay_batch(
-	current: &mut Arc<MemTable>,
-	batch: &Batch,
-	arena_size: usize,
-	mut emit: impl FnMut(Arc<MemTable>, bool) -> Result<()>,
-) -> Result<()> {
-	loop {
-		match current.add(batch) {
-			Err(Error::ArenaFull) if current.is_empty() => {
-				let oversized = Arc::new(MemTable::new(oversized_arena_size(batch)?));
-				oversized.add(batch)?;
-				return emit(oversized, true);
-			}
-			Err(Error::ArenaFull) => {
-				let full = std::mem::replace(current, Arc::new(MemTable::new(arena_size)));
-				emit(full, false)?;
-			}
-			result => return result,
-		}
-	}
-}
-
-/// The arena that a batch too large for a memtable gets of its own: its estimate and some room. An
-/// estimate that does not fit in an address (a 32-bit target) is an error, and not a wrapped size.
-fn oversized_arena_size(batch: &Batch) -> Result<usize> {
-	usize::try_from(batch.memtable_size_estimate())
-		.ok()
-		.and_then(|estimate| estimate.checked_add(4096))
-		.ok_or_else(|| {
-			Error::Other(format!(
-				"a recovered batch of {} bytes does not fit in memory on this platform",
-				batch.memtable_size_estimate()
-			))
-		})
-}
-
-/// Replays the Write-Ahead Log (WAL) to recover recent writes.
-///
-/// Creates one memtable per WAL segment, matching the original design where
-/// each WAL segment corresponds to one memtable.
-///
-/// # Arguments
-/// * `wal_dir` - Path to the WAL directory
-/// * `min_wal_number` - Minimum WAL number to replay (older segments are skipped)
-/// * `arena_size` - Size for each memtable arena
-///
-/// # Returns
-/// * `Ok((Some(max_seq_num), memtables))` - Memtables with their WAL numbers
-/// * `Ok((None, vec![]))` - No data recovered
-/// * `Err(...)` - Error during replay
-pub(crate) type ReplayResult = (Option<u64>, Vec<(Arc<MemTable>, bool, u64)>);
+/// Ordered flushes and their WAL segment numbers. Only a final in-memory
+/// table can become the active table after recovery.
+pub(crate) type ReplayResult = (Option<u64>, SegmentTables);
 /// The newest segment of the log, as the replay read it: its number, and the offset where its last
 /// complete record ends. The reader stops at that offset, which is the end of the file unless the
 /// file holds bytes after the records that the reader takes for the end of the log, such as zeros.
 /// `None` for a sealed log and for a log that holds no segment.
-pub(crate) type ReplayInnerResult =
-	(Option<u64>, Vec<(Arc<MemTable>, bool, u64)>, usize, usize, Option<(u64, u64)>);
+pub(crate) type ReplayInnerResult = (Option<u64>, SegmentTables, usize, usize, Option<(u64, u64)>);
 
 /// Replays the WAL whose segments are as `context` says, and counts what it replayed.
 pub(crate) fn replay_wal_inner_with(
@@ -188,7 +119,7 @@ pub(crate) fn replay_wal_inner_with(
 		let (max_seq, memtables) =
 			crate::wal::sealed_recovery::replay(context, wal_dir, min_wal_number, arena_size)?;
 		let segments =
-			memtables.iter().map(|(_, _, id)| *id).collect::<std::collections::HashSet<_>>();
+			memtables.iter().map(|(_, id)| *id).collect::<std::collections::HashSet<_>>();
 		return Ok((max_seq, memtables, 0, segments.len(), None));
 	}
 
@@ -232,8 +163,8 @@ pub(crate) fn replay_wal_inner_with(
 	let mut segments_processed = 0;
 	let mut newest_end: Option<(u64, u64)> = None;
 
-	// Collect memtables - one per WAL segment
-	let mut memtables: Vec<(Arc<MemTable>, bool, u64)> = Vec::new();
+	// Keep flushes in replay order and retain the segment of each.
+	let mut memtables: SegmentTables = Vec::new();
 
 	// Collect segments to replay in order
 	let mut segments_to_replay: Vec<SegmentRef> = Vec::new();
@@ -270,8 +201,8 @@ pub(crate) fn replay_wal_inner_with(
 
 		tracing::debug!("Processing WAL segment #{:020}", segment_id);
 
-		// Create a new memtable for this segment
-		let mut current_memtable = Arc::new(MemTable::new(arena_size));
+		// A new segment starts a fresh replay buffer.
+		let mut replay = replay_segment(&mut memtables, segment_id, arena_size);
 
 		// Open the segment file
 		let file = fs.open_read(&segment.file_path)?;
@@ -303,15 +234,7 @@ pub(crate) fn replay_wal_inner_with(
 						offset
 					);
 
-					// Apply batch to current memtable, falling back to a dedicated
-					// oversized memtable if it (or a fresh replacement) can't hold it.
-					current_memtable = apply_batch_with_oversized_fallback(
-						current_memtable,
-						&batch,
-						arena_size,
-						segment_id,
-						&mut memtables,
-					)?;
+					replay.push(batch)?;
 				}
 				Err(WalError::Corruption(err)) => {
 					tracing::error!(
@@ -333,10 +256,7 @@ pub(crate) fn replay_wal_inner_with(
 			}
 		}
 
-		// Save this segment's memtable if it has data
-		if !current_memtable.is_empty() {
-			memtables.push((current_memtable, false, segment_id));
-		}
+		replay.finish()?;
 
 		// The segments are read in order, so the last one that is read is the newest.
 		newest_end = Some((segment_id, last_valid_offset as u64));
@@ -360,7 +280,7 @@ pub(crate) fn replay_wal_inner_with(
 	};
 
 	tracing::debug!(
-		"WAL recovery complete: {} batches across {} segments, {} memtables created, max_seq_num={:?}",
+		"WAL recovery complete: {} batches across {} segments, {} replay outputs, max_seq_num={:?}",
 		total_batches_replayed,
 		segments_processed,
 		memtables.len(),
@@ -1101,8 +1021,8 @@ mod tests {
 
 		// Verify the memtables contain entries from BOTH segments
 		let mut entry_count = 0;
-		for (memtable, _, _) in memtables {
-			let mut iter = memtable.iter();
+		for (memtable, _) in memtables {
+			let mut iter = memtable.expect_memory().iter();
 			while iter.valid() {
 				entry_count += 1;
 				iter.next().unwrap();
@@ -1170,8 +1090,8 @@ mod tests {
 
 		// Verify all 3 entries are in the memtables (from all 3 segments)
 		let mut entry_count = 0;
-		for (memtable, _, _) in memtables {
-			let mut iter = memtable.iter();
+		for (memtable, _) in memtables {
+			let mut iter = memtable.expect_memory().iter();
 			while iter.valid() {
 				entry_count += 1;
 				iter.next().unwrap();
@@ -1229,8 +1149,8 @@ mod tests {
 
 		// Verify all 4 entries from both segments are in the memtables
 		let mut entry_count = 0;
-		for (memtable, _, _) in memtables {
-			let mut iter = memtable.iter();
+		for (memtable, _) in memtables {
+			let mut iter = memtable.expect_memory().iter();
 			while iter.valid() {
 				entry_count += 1;
 				iter.next().unwrap();
@@ -1552,8 +1472,8 @@ mod tests {
 
 		// Verify all 4 entries from both segments are recovered
 		let mut entry_count = 0;
-		for (memtable, _, _) in memtables {
-			let mut iter = memtable.iter();
+		for (memtable, _) in memtables {
+			let mut iter = memtable.expect_memory().iter();
 			while iter.valid() {
 				entry_count += 1;
 				iter.next().unwrap();
@@ -1672,13 +1592,13 @@ mod tests {
 		assert_eq!(memtables.len(), 3, "Should create one memtable per WAL segment");
 
 		// Verify each memtable has correct WAL number
-		assert_eq!(memtables[0].2, 0, "First memtable should have WAL 0");
-		assert_eq!(memtables[1].2, 1, "Second memtable should have WAL 1");
-		assert_eq!(memtables[2].2, 2, "Third memtable should have WAL 2");
+		assert_eq!(memtables[0].1, 0, "First memtable should have WAL 0");
+		assert_eq!(memtables[1].1, 1, "Second memtable should have WAL 1");
+		assert_eq!(memtables[2].1, 2, "Third memtable should have WAL 2");
 
 		// Verify each memtable has correct data
 		{
-			let mut iter = memtables[0].0.iter();
+			let mut iter = memtables[0].0.expect_memory().iter();
 			iter.seek_first().unwrap();
 			let mut count = 0;
 			while iter.valid() {
@@ -1690,7 +1610,7 @@ mod tests {
 			assert_eq!(count, 1);
 		}
 		{
-			let mut iter = memtables[1].0.iter();
+			let mut iter = memtables[1].0.expect_memory().iter();
 			iter.seek_first().unwrap();
 			let mut count = 0;
 			while iter.valid() {
@@ -1702,7 +1622,7 @@ mod tests {
 			assert_eq!(count, 1);
 		}
 		{
-			let mut iter = memtables[2].0.iter();
+			let mut iter = memtables[2].0.expect_memory().iter();
 			iter.seek_first().unwrap();
 			let mut count = 0;
 			while iter.valid() {
@@ -1750,22 +1670,12 @@ mod tests {
 		let (max_seq_num_opt, memtables) = replay_wal(wal_dir, 0, arena_size).unwrap();
 
 		assert_eq!(max_seq_num_opt, Some(200));
-		assert_eq!(
-			memtables.len(),
-			2,
-			"expected one memtable for segment 0 and one oversized memtable for segment 1"
-		);
-
-		let (_ikey0, val0) = memtables
-			.iter()
-			.find_map(|(mt, _, _)| mt.get(b"key0", None))
-			.expect("key0 must be recovered");
-		assert_eq!(val0, b"value0".to_vec());
-
-		let (_ikey1, val1) = memtables
-			.iter()
-			.find_map(|(mt, _, _)| mt.get(b"key1", None))
-			.expect("key1 must be recovered");
-		assert_eq!(val1, big_value);
+		let [(first, 0), (crate::wal::replay::ReplayTable::Direct(batch), 1)] = &memtables[..]
+		else {
+			panic!("expected an in-memory table followed by a direct write");
+		};
+		assert_eq!(first.expect_memory().get(b"key0", None).unwrap().1, b"value0");
+		assert_eq!(batch.entries[0].key, b"key1");
+		assert_eq!(batch.entries[0].value.as_ref().unwrap(), &big_value);
 	}
 }

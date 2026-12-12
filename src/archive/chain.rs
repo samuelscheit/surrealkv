@@ -21,6 +21,14 @@ pub(super) struct Boundary {
 }
 
 impl Boundary {
+	pub fn checkpoint(self, id: &[u8]) -> super::ArchiveCheckpoint {
+		super::ArchiveCheckpoint {
+			timeline_id: id.try_into().expect("validated archive identity"),
+			seq: self.seq,
+			chain_digest: self.digest,
+		}
+	}
+
 	pub fn advance(self, batch: &Batch, raw: &[u8]) -> Result<Self> {
 		if batch.is_empty() || batch.starting_seq_num <= self.seq {
 			return Err(invalid("invalid batch order"));

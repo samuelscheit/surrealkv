@@ -48,23 +48,13 @@ pub(crate) fn validate(opts: &Options) -> Result<()> {
 	Ok(())
 }
 
-// A sync of a leaf cannot persist the entry naming it in its parent.
-// Remember the existing ancestor before create_dir_all hides that boundary.
+// An existing directory may have been left by an interrupted creator that
+// never synced its parent. Resolve relative paths and symlinks before walking
+// to the root, including on retries where create_dir_all does nothing.
+#[allow(clippy::disallowed_methods, reason = "native-only archive directories")]
 pub(crate) fn create_durable_dir(fs: &dyn Fs, path: &Path) -> Result<()> {
-	let mut dirs = Vec::new();
-	for ancestor in path.ancestors() {
-		let dir = if ancestor.as_os_str().is_empty() {
-			Path::new(".")
-		} else {
-			ancestor
-		};
-		dirs.push(dir);
-		if fs.try_exists(dir)? {
-			break;
-		}
-	}
 	fs.create_dir_all(path)?;
-	for dir in dirs {
+	for dir in path.canonicalize()?.ancestors() {
 		fs.sync_dir(dir)?;
 	}
 	Ok(())
@@ -290,6 +280,38 @@ impl Archive {
 	}
 }
 
+/// A primary-confirmed archive prefix. Persist all three fields together in
+/// trusted storage independent of the archive, then use [`recover_to_checkpoint`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArchiveCheckpoint {
+	/// Opaque archive identity including format and versioning mode.
+	pub timeline_id: [u8; ID_LEN],
+	/// Inclusive end sequence, zero for the empty prefix.
+	pub seq: u64,
+	/// SHA-256 chain through the exact batch ending at `seq`.
+	pub chain_digest: [u8; 32],
+}
+
+impl Tree {
+	/// Atomically capture the last durably published group of this primary,
+	/// or `None` if archiving is disabled. Publication can precede visibility
+	/// to readers during a concurrent commit.
+	pub fn archive_checkpoint(&self) -> Option<ArchiveCheckpoint> {
+		let archive = self.core.archive.get()?;
+		Some(archive.tip.lock().checkpoint(&archive.id))
+	}
+}
+
+/// Like [`recover_to`], but requires the exact prefix independently recorded
+/// by [`Tree::archive_checkpoint`]. A mismatch leaves the destination absent.
+pub fn recover_to_checkpoint(
+	archive: impl AsRef<Path>,
+	opts: Options,
+	checkpoint: &ArchiveCheckpoint,
+) -> Result<()> {
+	recover(archive.as_ref(), opts, checkpoint.seq, Some(checkpoint))
+}
+
 /// Reconstruct an independent database in a new directory at an inclusive
 /// transaction end sequence, or zero for an empty database. Open it afterwards
 /// with the same options. The destination must have archiving disabled.
@@ -297,15 +319,27 @@ impl Archive {
 /// Reads immutable segments only, so the source may remain open. Stages the
 /// native manifest and tables beside the destination and renames only on success.
 /// Run this synchronous operation on a blocking thread.
+///
+/// This verifies internal consistency only. A caller must trust the archive
+/// to select the right history. To detect a coherent fork or replacement,
+/// use [`recover_to_checkpoint`] with an independently saved checkpoint.
+pub fn recover_to(archive: impl AsRef<Path>, opts: Options, target: u64) -> Result<()> {
+	recover(archive.as_ref(), opts, target, None)
+}
+
 #[allow(
 	clippy::disallowed_methods,
 	reason = "exclusive directory creation for a native-only restore"
 )]
-pub fn recover_to(archive: impl AsRef<Path>, mut opts: Options, target: u64) -> Result<()> {
+fn recover(
+	dir: &Path,
+	mut opts: Options,
+	target: u64,
+	checkpoint: Option<&ArchiveCheckpoint>,
+) -> Result<()> {
 	validate(&opts)?;
 	opts.validate()?;
 	let fs = Arc::clone(&opts.fs);
-	let dir = archive.as_ref();
 	let dest = opts.path.clone();
 	if opts.wal_archive.is_some() || dest.as_os_str().is_empty() || fs.try_exists(&dest)? {
 		return Err(invalid("restore needs a fresh destination with archiving disabled"));
@@ -318,7 +352,10 @@ pub fn recover_to(archive: impl AsRef<Path>, mut opts: Options, target: u64) -> 
 	opts.path.clone_from(&stage);
 	let result = (|| {
 		Tree::create_directory_structure(&opts)?;
-		restore::restore(Arc::new(opts.clone()), dir, &id, target)?;
+		let reached = restore::restore(Arc::new(opts.clone()), dir, &id, target)?;
+		if checkpoint.is_some_and(|expected| *expected != reached.checkpoint(&id)) {
+			return Err(invalid("archive checkpoint mismatch"));
+		}
 		crate::lsm::sync_directory_structure(&opts)?;
 		if fs.try_exists(&dest)? {
 			return Err(invalid("destination already exists"));
@@ -406,11 +443,28 @@ mod tests {
 		let mut second = Batch::new(2);
 		second.set(b"a".to_vec(), b"second".to_vec(), 0).unwrap();
 		second.set(b"b".to_vec(), b"second".to_vec(), 0).unwrap();
+		// Independently capture the first boundary, then stage the same
+		// transaction with a suffix. The segment digest is now different.
+		let prefix = archive.stage(0, std::slice::from_ref(&first), false).await.unwrap();
+		let checkpoint = prefix.end.checkpoint(&archive.id);
 		let staged = archive.stage(0, &[first, second], false).await.unwrap();
 		let intent = opts.fs.read(&opts.path.join(ID)).unwrap();
 		staged.finish().await.unwrap();
 		let copy = |name| Options::default().with_path(root.path().join(name));
 		assert!(recover_to(&dir, copy("partial"), 2).is_err());
+		recover_to_checkpoint(&dir, copy("prefix"), &checkpoint).unwrap();
+		let db = TreeBuilder::with_options(copy("prefix")).build().unwrap();
+		assert_eq!(db.visible_sequence(), 1);
+		assert!(db.archive_checkpoint().is_none());
+		assert_eq!(db.begin().unwrap().get(b"a").unwrap().unwrap(), b"first");
+		db.close().await.unwrap();
+		let mut wrong = checkpoint;
+		wrong.chain_digest = archive.tip.lock().digest;
+		assert!(recover_to_checkpoint(&dir, copy("wrong"), &wrong).is_err());
+		let mut empty = Boundary::default().checkpoint(&archive.id);
+		recover_to_checkpoint(&dir, copy("empty"), &empty).unwrap();
+		empty.timeline_id[8] ^= 1;
+		assert!(recover_to_checkpoint(&dir, copy("foreign"), &empty).is_err());
 		for (seq, name, value) in [(1, "one", "first"), (3, "both", "second")] {
 			recover_to(&dir, copy(name), seq).unwrap();
 			let db = TreeBuilder::with_options(copy(name)).build().unwrap();
@@ -438,3 +492,6 @@ fn unsupported_platform_refuses_archive_and_restore_before_io() {
 		assert!(matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported));
 	}
 }
+
+#[cfg(all(test, unix))]
+mod durability_tests;

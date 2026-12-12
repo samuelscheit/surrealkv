@@ -430,8 +430,7 @@ pub(crate) struct DecodedManifest {
 	pub(crate) snapshots: Vec<SnapshotInfo>,
 }
 
-/// Shared by live manifests, migrations and staged restores. A restore
-/// generates table IDs lazily, without retaining open tables or an ID list.
+/// Shared by live manifests, migrations and staged restores.
 pub(crate) fn write_plain_manifest(
 	mut out: impl Write,
 	version: u16,
@@ -840,7 +839,11 @@ impl LevelManifest {
 	}
 
 	/// Helper to load a single table by ID, from `fs`.
-	fn load_table_in(fs: &dyn Fs, table_id: u64, opts: Arc<Options>) -> Result<Arc<Table>> {
+	pub(crate) fn load_table_in(
+		fs: &dyn Fs,
+		table_id: u64,
+		opts: Arc<Options>,
+	) -> Result<Arc<Table>> {
 		let table_file_path = opts.sstable_file_path(table_id);
 
 		// Open the table file

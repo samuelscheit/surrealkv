@@ -33,7 +33,7 @@
   batch boundary to its SHA-256 chain before WAL append. Confirm only the
   recovered boundary, including when a group was torn.
 * `src/archive.rs:25-34,119-127,282-318`: require Unix directory sync and
-  persist each new path component through the first existing ancestor.
+  persist the entire resolved path through the root, even on a retry.
 * `src/archive.rs:295-311` and `src/wal/recovery.rs:244-254`: avoid building a
   history-sized restore WAL. Flush staged tables in order and release them
   before publication. Keep the destination absent on invalid input.
@@ -41,7 +41,7 @@
 ## Opening the store
 
 ```rust
-use surrealkv::{IsolationLevel, Options, TreeBuilder, recover_to};
+use surrealkv::{IsolationLevel, Options, TreeBuilder, recover_to_checkpoint};
 
 let opts = Options::default()
     .with_isolation_level(IsolationLevel::Serializable)
@@ -51,8 +51,9 @@ let tree = TreeBuilder::with_options(opts.clone().with_wal_archive("/backup/ledg
 let mut tx = tree.begin()?;
 tx.set(b"balance", b"100")?;
 tx.commit().await?;
-let target = tree.visible_sequence();
-recover_to("/backup/ledger", opts.with_path("/data/restored".into()), target)?;
+let checkpoint = tree.archive_checkpoint().expect("archiving enabled");
+// Persist all fields together outside the archive before relying on this prefix.
+recover_to_checkpoint("/backup/ledger", opts.with_path("/data/restored".into()), &checkpoint)?;
 tree.close().await?;
 ```
 
@@ -65,8 +66,10 @@ with either option enabled. Creating checkpoints remains supported.
 ## Recovery contract
 
 * Start on an empty tree with a dedicated empty archive directory on a native
-  Unix filesystem that supports directory fsync. New directory entries are
-  synced through the existing ancestor. Use separate paths. Reopen with the
+  Unix filesystem that supports directory fsync. On creation and reopen,
+  directory sync walks from the resolved leaf through the filesystem root.
+  An existing parent may still need a sync after an interrupted or concurrent
+  creation. Use separate paths. Reopen with the
   same archive and versioning setting. Encryption and custom orderings are
   refused. Protect the plaintext backups as carefully as the database.
 * Each immutable `.skwal` contains the timeline ID, predecessor sequence and
@@ -85,19 +88,31 @@ with either option enabled. Creating checkpoints remains supported.
   sequence to select the expected digest from the primary. It can publish
   a pending prefix only on an exact match. Chain verification at open and
   archive space grow with history. There is no retention or checkpoint rebasing.
-* Record `visible_sequence()` at desired recovery boundaries. It is a global
-  watermark and can include concurrent commits. Use zero or an exact batch end.
-  A sequence in an abandoned allocation, inside a batch or beyond the archive
-  fails. Application timestamps may be backdated and are not commit order.
-* `recover_to` is synchronous. Supply compatible options for a fresh path with
-  archiving disabled. Missing parents are created. It streams batches into
-  staged SSTables and writes the manifest before publishing the directory.
-  Restored values stay inline so the restore holds no registry of value-log
-  files. Subsequent writes use the configured value log. Replay holds a
-  bounded number of memtables plus the current batch, including a dedicated
-  arena if that batch exceeds the configured size. Opening the
-  restored tree loads ordinary table metadata without replaying the archive.
-  A new archive cannot currently start on a nonempty restored tree.
+* Capture `Tree::archive_checkpoint()` on the primary and save the complete
+  `ArchiveCheckpoint` in independent trusted storage. Its opaque timeline ID
+  includes the format and versioning mode. The sequence and chain digest come
+  from the same published group. The result can include concurrent commits
+  just before their visibility to readers. A tree without an archive returns
+  `None`. This small record is separate from a database checkpoint.
+* `recover_to_checkpoint` compares the timeline, sequence and digest of the
+  requested prefix before publication. A mismatch discards staging. Even for a
+  target within a group, the entire segment must pass its own integrity checks.
+  The independent digest authenticates only the prefix through that target.
+* Use `recover_to` only with a trusted archive. Its internal checks accept a
+  consistent alternative history on the same timeline. `visible_sequence()`
+  supplies a sequence alone. Zero and exact batch ends are valid targets.
+  Gaps, positions inside a batch and sequences beyond the archive fail.
+  Application timestamps may be backdated and do not define commit order.
+* Both restore functions are synchronous. Supply compatible options for a fresh
+  path with archiving disabled. Missing parents are created. Replay writes
+  inline values to private SSTables. A batch that exceeds a fresh arena goes
+  directly to a sorted table, as during WAL recovery. Each merge opens at most
+  eight inputs, preserves the encoded versions and range deletions, then
+  removes the inputs. The published manifest has one L0 table for a nonempty
+  prefix and none for sequence zero. Memory still depends on the largest batch,
+  table indexes, filters and range deletion metadata. Subsequent writes use
+  the configured value log. A new archive cannot currently start on a
+  nonempty restored tree.
 
 ## SurrealDB 4.1
 

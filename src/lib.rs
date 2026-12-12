@@ -11,7 +11,7 @@
 	allow(clippy::disallowed_methods, reason = "tests build and inspect directories on a disk")
 )]
 mod archive;
-pub use archive::recover_to;
+pub use archive::{recover_to, recover_to_checkpoint, ArchiveCheckpoint};
 pub mod autotune;
 mod batch;
 pub use byteslice::{self, ByteSlice};
