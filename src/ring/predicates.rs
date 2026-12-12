@@ -54,8 +54,8 @@ impl Predicates {
 	// writer can be missed, even between claiming and publishing a ring slot.
 	pub fn record(&mut self, writer: &Arc<CommitEntry>, deletes: Vec<Span>) {
 		if !writer.keys().is_empty() {
-			self.writers.push_back(writer.clone());
-			self.deletes.extend(deletes.into_iter().map(|d| (writer.clone(), d)));
+			self.writers.push_back(Arc::clone(writer));
+			self.deletes.extend(deletes.into_iter().map(|d| (Arc::clone(writer), d)));
 		}
 	}
 

@@ -288,7 +288,7 @@ pub fn recover_to(archive: impl AsRef<Path>, mut opts: Options, target: u64) -> 
 	let id = identity(&opts, fs.read(&dir.join(ID))?)?;
 	let stage = parent.join(format!(".skv-restore-{:032x}", rand::random::<u128>()));
 	std::fs::create_dir(&stage)?;
-	opts.path = stage.clone();
+	opts.path.clone_from(&stage);
 	let result = (|| {
 		Tree::create_directory_structure(&opts)?;
 		LevelManifest::new_in(&*fs, Arc::new(opts.clone()))?;
