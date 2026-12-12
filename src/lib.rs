@@ -10,6 +10,8 @@
 	test,
 	allow(clippy::disallowed_methods, reason = "tests build and inspect directories on a disk")
 )]
+mod archive;
+pub use archive::recover_to;
 pub mod autotune;
 mod batch;
 pub use byteslice::{self, ByteSlice};
@@ -288,6 +290,8 @@ pub enum WalRecoveryMode {
 pub struct Options {
 	/// Conflict policy shared by all transactions on this tree.
 	pub isolation_level: IsolationLevel,
+	/// Independent archive directory, bound to this database on its first open.
+	pub wal_archive: Option<PathBuf>,
 	pub block_size: usize,
 	pub block_restart_interval: usize,
 	pub filter_policy: Option<Arc<dyn FilterPolicy>>,
@@ -442,6 +446,7 @@ impl Default for Options {
 			block_size: 64 * 1024, // 64KB
 			block_restart_interval: 16,
 			isolation_level: IsolationLevel::default(),
+			wal_archive: None,
 			comparator,
 			internal_comparator,
 			compression_per_level: Vec::new(),
@@ -487,6 +492,14 @@ impl Default for Options {
 impl Options {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// Archive every applied commit group before acknowledging it. Start on
+	/// an empty native, unencrypted tree. Reopen with this same directory.
+	/// Forces immediate durability even for eventual transactions.
+	pub fn with_wal_archive(mut self, directory: impl Into<PathBuf>) -> Self {
+		self.wal_archive = Some(directory.into());
+		self
 	}
 
 	/// Select the conflict policy before opening the tree.
@@ -848,6 +861,17 @@ impl Options {
 	/// address space are checked against it, so that a 32-bit target's limits are tested on any
 	/// host.
 	fn validate_for_pointer_width(&self, pointer_bits: u32) -> Result<()> {
+		if let Some(dir) = &self.wal_archive {
+			archive::validate(self)?;
+			if dir.as_os_str().is_empty()
+				|| dir.starts_with(&self.path)
+				|| self.path.starts_with(dir)
+			{
+				return Err(Error::InvalidArgument(
+					"Use separate database and WAL archive directories".into(),
+				));
+			}
+		}
 		if self.isolation_level == IsolationLevel::Serializable
 			&& self.comparator.name() != BytewiseComparator::default().name()
 		{

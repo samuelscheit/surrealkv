@@ -1572,6 +1572,15 @@ impl CommitPipeline {
 
 		self.heal_wal(epoch).await?;
 
+		// Only the primary WAL can decide the outcome of an interrupted group.
+		// Stage after healing, when the previous pending group cannot reappear.
+		let archive = self.inner.archive.get();
+		let sync = sync || archive.is_some();
+		let previous = self.inner.visible_seq_num.load(Ordering::Acquire);
+		if let Some(archive) = archive {
+			archive.stage(previous, batches, self.inner.opts.enable_versioning).await?;
+		}
+
 		// 1. Process batches: separate large values to VLog if enabled (WiscKey WAL bypass)
 		// and encode for WAL
 		let vlog_threshold = self.inner.opts.vlog_value_threshold;
@@ -1802,6 +1811,12 @@ impl CommitPipeline {
 					}
 				}
 			}
+		}
+
+		// An archive error after apply follows the stopped-database path.
+		// No later group may publish ahead of this group.
+		if let Some(archive) = archive {
+			archive.finish(previous).await?;
 		}
 
 		Ok(())

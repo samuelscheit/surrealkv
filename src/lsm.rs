@@ -280,6 +280,7 @@ pub(crate) struct CoreInner {
 
 	/// Write-Ahead Log (WAL) for durability
 	pub(crate) wal: WalManager,
+	pub(crate) archive: std::sync::OnceLock<Arc<crate::archive::Archive>>,
 
 	/// Lock file to prevent multiple processes from opening the same database
 	pub(crate) lockfile: Mutex<LockFile>,
@@ -538,6 +539,7 @@ impl CoreInner {
 			active_txn_tracker: Arc::new(crate::tracker::ActiveTxnTracker::new()),
 			vlog,
 			wal: WalManager::new(wal_instance),
+			archive: Default::default(),
 			lockfile: Mutex::new(lockfile),
 			error_handler,
 			visible_seq_num,
@@ -2756,6 +2758,9 @@ impl Core {
 
 		// Set visible sequence number (in-memory, will be persisted on next flush)
 		inner.visible_seq_num.store(max_seq_num, Ordering::Release);
+		if let Some(archive) = crate::archive::Archive::attach(&opts, max_seq_num)? {
+			inner.archive.get_or_init(|| archive);
+		}
 
 		// Clean up any orphaned SST files from previous crashes
 		// SAFETY: This must happen AFTER WAL replay so data is recovered
@@ -3114,6 +3119,9 @@ impl Core {
 		})?;
 		tracing::debug!("Directory sync complete");
 
+		if let Some(archive) = self.inner.archive.get() {
+			archive.close()?;
+		}
 		// Step 7: Release the database lock
 		let mut lockfile = self.inner.lockfile.lock()?;
 		lockfile.release()?;
@@ -3609,7 +3617,7 @@ impl Tree {
 	}
 
 	/// Creates all required directory structure for the LSM tree
-	fn create_directory_structure(opts: &Options) -> Result<()> {
+	pub(crate) fn create_directory_structure(opts: &Options) -> Result<()> {
 		let fs = &*opts.fs;
 		// Create base directory
 		fs.create_dir_all(&opts.path)?;
@@ -3625,6 +3633,12 @@ impl Tree {
 		}
 
 		Ok(())
+	}
+
+	/// Latest visible transaction end sequence, suitable as an inclusive
+	/// recovery target. Concurrent commits may advance it between calls.
+	pub fn visible_sequence(&self) -> u64 {
+		self.core.seq_num()
 	}
 
 	/// Transactions provide a consistent, atomic view of the database.
@@ -3712,6 +3726,9 @@ impl Tree {
 		&self,
 		checkpoint_dir: P,
 	) -> Result<CheckpointMetadata> {
+		if self.core.archive.get().is_some() {
+			return Err(Error::InvalidArgument("Live restore would fork the WAL archive".into()));
+		}
 		if self.core.opts.isolation_level == crate::IsolationLevel::Serializable {
 			return Err(Error::InvalidArgument(
 				"Live restore would invalidate serializable snapshots".into(),
@@ -4464,7 +4481,7 @@ pub(crate) fn fsync_directory<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
 
 /// Syncs all directory structures for the LSM store to ensure durability
 /// Returns explicit errors indicating which path failed
-fn sync_directory_structure(opts: &Options) -> Result<()> {
+pub(crate) fn sync_directory_structure(opts: &Options) -> Result<()> {
 	// Sync all subdirectories with explicit error handling
 	let fs = &*opts.fs;
 	fs.sync_dir(&opts.sstable_dir()).map_err(|e| {
