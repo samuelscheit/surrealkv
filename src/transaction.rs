@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::batch::Batch;
 use crate::error::{Error, Result};
 use crate::lsm::Core;
+use crate::ring::predicates::{Reads, Span};
 use crate::snapshot::{HistoryIterator, MergeDirection, Snapshot, SnapshotIterator};
 use crate::tracker::ActiveTxnGuard;
 use crate::{InternalKeyKind, InternalKeyRef, IntoBytes, Key, LSMIterator, Value};
@@ -337,6 +338,10 @@ pub struct Transaction {
 	/// [`get_for_update`]: Transaction::get_for_update
 	pub(crate) read_set: BTreeMap<Key, u32>,
 
+	// Reads can escape a rolled-back savepoint and influence later writes.
+	// Keep them for the whole transaction, separately from explicit locks.
+	observations: Option<parking_lot::Mutex<Reads>>,
+
 	/// `closed` indicates if the transaction is closed. A closed transaction
 	/// cannot make any more changes to the data.
 	closed: bool,
@@ -422,6 +427,9 @@ impl Transaction {
 		Ok(Self {
 			mode,
 			snapshot,
+			observations: (mode == Mode::ReadWrite
+				&& core.opts.isolation_level == crate::IsolationLevel::Serializable)
+				.then(Default::default),
 			core,
 			write_set: BTreeMap::new(),
 			range_deletes: 0,
@@ -618,6 +626,20 @@ impl Transaction {
 		latest
 	}
 
+	fn observe(&self, key: &[u8]) {
+		if let Some(reads) = &self.observations {
+			reads.lock().points.insert(key.to_vec());
+		}
+	}
+
+	fn observe_range(&self, lo: Option<&[u8]>, hi: Option<&[u8]>) {
+		if let Some(reads) = &self.observations {
+			if lo.zip(hi).is_none_or(|(a, b)| a < b) {
+				reads.lock().ranges.insert(Span(lo.map(<[u8]>::to_vec), hi.map(<[u8]>::to_vec)));
+			}
+		}
+	}
+
 	/// Gets a value for a key if it exists.
 	pub fn get<K>(&self, key: K) -> Result<Option<Value>>
 	where
@@ -704,6 +726,7 @@ impl Transaction {
 		view: &mut Option<crate::snapshot::ReadView>,
 		f: impl FnOnce(Option<&[u8]>) -> R,
 	) -> Result<R> {
+		self.observe(key);
 		// RYOW semantics: the write set answers before the snapshot
 		let range_delete_entry = self.pending_range_delete(key);
 		if let Some(last_entry) = self.write_set.get(key).and_then(|entries| entries.last()) {
@@ -871,6 +894,7 @@ impl Transaction {
 		timestamp: u64,
 		state: Option<&crate::snapshot::IterState>,
 	) -> Result<Option<Value>> {
+		self.observe(key);
 		// RYOW: the version of the write set that answers at `timestamp`, as it would once
 		// committed. A write of the transaction at a time that has not come is not a candidate,
 		// and one to be stamped with the time of its commit is after every time that has passed.
@@ -937,6 +961,7 @@ impl Transaction {
 			return Err(Error::TransactionWriteOnly);
 		}
 
+		self.observe(key_slice);
 		let range_delete_entry = self.pending_range_delete(key_slice);
 
 		if let Some(last_entry) = self.write_set.get(key_slice).and_then(|entries| entries.last()) {
@@ -984,6 +1009,7 @@ impl Transaction {
 			return Err(Error::TransactionWriteOnly);
 		}
 
+		self.observe(key.as_slice());
 		// RYOW semantics: Read your own writes. If the value is in the write set,
 		// return it.
 		let range_delete_entry = self.pending_range_delete(key.as_slice());
@@ -1111,6 +1137,7 @@ impl Transaction {
 	/// The iterator iterates over all keys and values in the
 	/// range, inclusive of the start key, but not the end key.
 	pub fn range_with_options(&self, options: &ReadOptions) -> Result<impl LSMIterator + '_> {
+		self.observe_range(options.lower_bound.as_deref(), options.upper_bound.as_deref());
 		TransactionRangeIterator::new_with_options(
 			self,
 			Arc::clone(&self.core),
@@ -1183,6 +1210,7 @@ impl Transaction {
 		let snapshot = self.snapshot.as_ref().ok_or(Error::NoSnapshot)?;
 
 		// Use unified history_iter() which chooses the appropriate backend
+		self.observe_range(Some(start.as_slice()), Some(end.as_slice()));
 		let inner = snapshot.history_iter(
 			Some(start.as_slice()),
 			Some(end.as_slice()),
@@ -1405,33 +1433,14 @@ impl Transaction {
 	///
 	/// [`commit`]: Transaction::commit
 	async fn commit_inner(&mut self) -> Result<()> {
-		// If there are no pending writes, only the locked reads (if any) need
-		// commit-time validation; nothing is persisted.
-		if self.write_set.is_empty() {
-			if self.read_set.is_empty() {
-				return Ok(());
-			}
-			let read_set: Vec<Key> = std::mem::take(&mut self.read_set).into_keys().collect();
-			return self
-				.core
-				.check_conflicts(&read_set, self.start_seq_num, self.commit_window)
-				.await;
+		let mut reads = self.observations.take().map(|m| m.into_inner()).unwrap_or_default();
+		reads.points.extend(std::mem::take(&mut self.read_set).into_keys());
+		reads.points.retain(|k| !self.write_set.contains_key(k));
+		if self.write_set.is_empty() && reads.points.is_empty() && reads.ranges.is_empty() {
+			return Ok(());
 		}
 
-		// Create and prepare batch directly. `Batch::new(0)`: the
-		// `starting_seq_num` will be stamped by the commit pipeline after
-		// seq allocation. The pipeline derives oracle keys from
-		// `batch.entries` itself, so we don't pre-collect a parallel vector.
 		let mut batch = Batch::new(0);
-
-		// Locked-read keys not shadowed by a write join the oracle conflict
-		// check alongside the batch keys; shadowed keys are already covered
-		// by the batch entries.
-		let read_set: Vec<Key> = std::mem::take(&mut self.read_set)
-			.into_keys()
-			.filter(|k| !self.write_set.contains_key(k))
-			.collect();
-
 		// Extract the vector of entries for the current transaction,
 		// respecting the insertion order recorded with Entry::seqno.
 		// Generate a single timestamp for this commit
@@ -1488,13 +1497,8 @@ impl Transaction {
 			batch.add_record(entry.kind, entry.key, entry.value, timestamp)?;
 		}
 
-		// Write the batch to storage. The pipeline runs the oracle.check +
-		// seq alloc + oracle.publish + WAL atomically under `write_mutex`,
-		// then runs memtable apply OUTSIDE the lock.
 		let should_sync = self.durability == Durability::Immediate;
-		self.core
-			.commit(batch, should_sync, self.start_seq_num, self.commit_window, &read_set)
-			.await
+		self.core.commit(batch, should_sync, self.start_seq_num, self.commit_window, reads).await
 	}
 
 	pub fn rollback(&mut self) {
@@ -1502,6 +1506,7 @@ impl Transaction {
 		self.write_set.clear();
 		self.range_deletes = 0;
 		self.read_set.clear();
+		self.observations.take();
 		self.snapshot.take();
 		self.savepoints = 0;
 		self.write_seqno = 0;

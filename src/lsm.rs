@@ -45,7 +45,6 @@ use crate::{
 	Comparator,
 	Error,
 	FilterPolicy,
-	Key,
 	LSMIterator,
 	Options,
 	VLogChecksumLevel,
@@ -2833,7 +2832,7 @@ impl Core {
 		sync: bool,
 		start_seq: u64,
 		window: u64,
-		read_set: &[Key],
+		read_set: crate::ring::predicates::Reads,
 	) -> Result<()> {
 		// Commit the batch using the commit pipeline. `start_seq` is the
 		// transaction's snapshot seq and `window` the start of its conflict
@@ -2842,18 +2841,6 @@ impl Core {
 		// `read_set` carries locked-read keys that join the conflict check
 		// without being written.
 		self.commit_pipeline.commit(batch, sync, start_seq, window, read_set).await
-	}
-
-	pub(crate) async fn check_conflicts(
-		&self,
-		keys: &[Key],
-		start_seq: u64,
-		window: u64,
-	) -> Result<()> {
-		// Validate locked-read keys against the commit ring without writing
-		// anything. Used by transactions whose commit carries only locked
-		// reads.
-		self.commit_pipeline.check_conflicts(keys, start_seq, window).await
 	}
 
 	pub(crate) fn seq_num(&self) -> u64 {
@@ -3725,6 +3712,11 @@ impl Tree {
 		&self,
 		checkpoint_dir: P,
 	) -> Result<CheckpointMetadata> {
+		if self.core.opts.isolation_level == crate::IsolationLevel::Serializable {
+			return Err(Error::InvalidArgument(
+				"Live restore would invalidate serializable snapshots".into(),
+			));
+		}
 		self.refuse_on_a_file_system_that_is_not_std("restoring from a checkpoint")?;
 		// A checkpoint of this tree that is running copies the files this replaces, and takes the
 		// locks below to flush: wait for it, before anything else so that commits are not refused

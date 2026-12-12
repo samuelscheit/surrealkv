@@ -8,6 +8,7 @@ use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::commit_ring::{CommitRing, SlotRead, DEFAULT_COMMIT_RING_CAPACITY};
 use super::index::{key_hash, WriteIndex};
+use super::predicates::{tombstones, Predicates, Reads, Span};
 use super::queue::{CommitEntry, EntryState, Payload};
 use crate::batch::{wrap_inline, Batch};
 use crate::error::{Error, Result};
@@ -554,6 +555,7 @@ pub(crate) struct CommitPipeline {
 	/// The write keys of the commits that live or future windows can still reach, which
 	/// validation looks a committer's keys up in, see `validate`.
 	index: WriteIndex,
+	predicates: Option<Mutex<Predicates>>,
 	/// Admission permits, one per claimed entry, released only once the
 	/// completed prefix has passed it. At most half the ring's capacity of
 	/// entries therefore sit above the completed prefix, so the previous
@@ -665,6 +667,8 @@ impl CommitPipeline {
 			est_cap_lifted: AtomicBool::new(false),
 			overflow: Mutex::new(BTreeMap::new()),
 			index: WriteIndex::new(),
+			predicates: (inner.opts.isolation_level == crate::IsolationLevel::Serializable)
+				.then(Default::default),
 			admission,
 			inner,
 			write_stall,
@@ -902,13 +906,8 @@ impl CommitPipeline {
 
 	/// Validates locked reads against every commit in the transaction's
 	/// window without submitting a write.
-	pub(crate) async fn check_conflicts(
-		&self,
-		read_keys: &[Key],
-		start_seq: u64,
-		window: u64,
-	) -> Result<()> {
-		if read_keys.is_empty() {
+	async fn check_conflicts(&self, read_keys: &Reads, start_seq: u64, window: u64) -> Result<()> {
+		if read_keys.points.is_empty() && read_keys.ranges.is_empty() {
 			return Ok(());
 		}
 		if self.shutdown.load(Ordering::Acquire) {
@@ -919,7 +918,7 @@ impl CommitPipeline {
 		// The claimed sequence bounds the window; the entry publishes nothing, so the guard
 		// aborts it once it is validated.
 		let entry = Arc::new(CommitEntry::new(Vec::new(), permit));
-		let seq = self.publish(&entry);
+		let seq = self.publish(&entry, Vec::new());
 		let _claim = ClaimGuard {
 			pipeline: self,
 			entry: &entry,
@@ -934,7 +933,7 @@ impl CommitPipeline {
 		sync: bool,
 		start_seq: u64,
 		window: u64,
-		read_set: &[Key],
+		mut read_set: Reads,
 	) -> Result<()> {
 		if self.shutdown.load(Ordering::Acquire) {
 			return Err(Error::PipelineStall);
@@ -945,7 +944,7 @@ impl CommitPipeline {
 
 		// If batch is empty, only validate conflicts for locked reads
 		if batch.is_empty() {
-			return self.check_conflicts(read_set, start_seq, window).await;
+			return self.check_conflicts(&read_set, start_seq, window).await;
 		}
 
 		// The committer wraps the values and encodes the batch, so the flusher, which runs the
@@ -981,14 +980,20 @@ impl CommitPipeline {
 
 		let write_keys: Vec<Key> = batch.entries.iter().map(|e| e.key.clone()).collect();
 		let entry = Arc::new(CommitEntry::new(write_keys, permit));
-		let seq = self.publish(&entry);
+		let deletes = if self.predicates.is_some() {
+			tombstones(&batch)
+		} else {
+			Vec::new()
+		};
+		read_set.ranges.extend(deletes.iter().cloned());
+		let seq = self.publish(&entry, deletes);
 
 		// A conflict aborts the entry, and so does a committer that fails before its verdict.
 		let claim = ClaimGuard {
 			pipeline: self,
 			entry: &entry,
 		};
-		self.validate(&entry, seq, start_seq, window, read_set)?;
+		self.validate(&entry, seq, start_seq, window, &read_set)?;
 
 		#[cfg(test)]
 		self.fire_commit(CommitStage::Validated);
@@ -1020,10 +1025,17 @@ impl CommitPipeline {
 	/// committer that claims a later one finds them without waiting for this one to publish (see
 	/// `WriteIndex`). Nothing is awaited from the record to the store, so a committer that finds
 	/// the keys before the sequence waits only for the claim.
-	fn publish(&self, entry: &Arc<CommitEntry>) -> u64 {
+	fn publish(&self, entry: &Arc<CommitEntry>, deletes: Vec<Span>) -> u64 {
 		self.index.insert(entry, self.ring.taken());
-		let seq = self.ring.claim();
-		entry.set_seq(seq);
+		let seq = {
+			let mut predicates = self.predicates.as_ref().map(Mutex::lock);
+			let seq = self.ring.claim();
+			entry.set_seq(seq);
+			if let Some(index) = &mut predicates {
+				index.record(entry, deletes);
+			}
+			seq
+		};
 		self.ring.publish_with(seq, Arc::clone(entry), |prev_seq, prev| {
 			// A live window may still reach an entry above the retired
 			// watermark: keep it where validation looks once its slot is gone.
@@ -1049,10 +1061,17 @@ impl CommitPipeline {
 		seq: u64,
 		start_seq: u64,
 		window: u64,
-		read_set: &[Key],
+		read_set: &Reads,
 	) -> Result<()> {
+		if self
+			.predicates
+			.as_ref()
+			.is_some_and(|p| p.lock().conflicts(entry, start_seq, window, read_set))
+		{
+			return Err(Error::TransactionWriteConflict);
+		}
 		let writes = entry.keys().iter().zip(entry.hashes().iter().copied());
-		let reads = read_set.iter().map(|k| (k, key_hash(k)));
+		let reads = read_set.points.iter().map(|k| (k, key_hash(k)));
 		for (key, hash) in writes.chain(reads) {
 			if self.index.conflicts(key, hash, seq, start_seq, window) {
 				return Err(Error::TransactionWriteConflict);
@@ -1471,6 +1490,9 @@ impl CommitPipeline {
 			None => completed,
 		};
 		self.ring.raise_taken(bound);
+		if let Some(predicates) = &self.predicates {
+			predicates.lock().retire(bound);
+		}
 	}
 
 	/// Frees up to `slots` of the ring slots and one chunk of the overflow entries that the retired

@@ -694,7 +694,7 @@ async fn child_a_batch_written_straight_to_l0() {
 	let window = pipeline.commit_window();
 	let start = tree.core.seq_num();
 	let refusal = RefuseAllocations::of_size(LEN + 2..=LEN + 2);
-	let result = tree.core.commit(batch, true, start, window, &[]).await;
+	let result = tree.core.commit(batch, true, start, window, Default::default()).await;
 	drop(refusal);
 	result.unwrap();
 	let read = tree.begin().unwrap().get(b"giant").unwrap().expect("the value is readable");

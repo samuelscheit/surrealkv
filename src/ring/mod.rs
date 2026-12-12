@@ -2,6 +2,7 @@ pub(crate) mod bench;
 mod commit_ring;
 mod index;
 mod pipeline;
+pub(crate) mod predicates;
 mod queue;
 pub(crate) mod sync;
 

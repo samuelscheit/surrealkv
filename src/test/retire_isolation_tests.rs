@@ -121,7 +121,19 @@ async fn raw_commit(
 ) -> crate::Result<()> {
 	let mut batch = Batch::new(0);
 	batch.add_record(InternalKeyKind::Set, key.to_vec(), Some(b"v".to_vec()), 0)?;
-	store.core.commit(batch, false, start_seq, window, read_set).await
+	store
+		.core
+		.commit(
+			batch,
+			false,
+			start_seq,
+			window,
+			crate::ring::predicates::Reads {
+				points: read_set.iter().cloned().collect(),
+				..Default::default()
+			},
+		)
+		.await
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -657,7 +669,16 @@ async fn a_transaction_that_begins_inside_retire_is_not_passed() {
 				let (start_seq, window) = (store.core.seq_num(), completed(&store));
 				store
 					.core
-					.commit(Batch::new(0), false, start_seq, window, &read_set)
+					.commit(
+						Batch::new(0),
+						false,
+						start_seq,
+						window,
+						crate::ring::predicates::Reads {
+							points: read_set.iter().cloned().collect(),
+							..Default::default()
+						},
+					)
 					.await
 					.unwrap();
 				tokio::time::sleep(Duration::from_millis(1)).await;

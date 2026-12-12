@@ -117,6 +117,16 @@ pub use crate::stall::WriteStallInfo;
 use crate::tde::EncryptionContext;
 #[doc(hidden)]
 pub use crate::tde::{CipherPreference, CipherSuite, KeyManager, KeyState, SoftwareKeyManager};
+/// How a tree validates transactions against concurrent commits.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub enum IsolationLevel {
+	/// Validate writes and explicit locked reads.
+	#[default]
+	Snapshot,
+	/// Also validate every point read, scan predicate and range tombstone.
+	Serializable,
+}
+
 pub use crate::transaction::{
 	Durability,
 	HistoryOptions,
@@ -276,6 +286,8 @@ pub enum WalRecoveryMode {
 
 #[derive(Clone)]
 pub struct Options {
+	/// Conflict policy shared by all transactions on this tree.
+	pub isolation_level: IsolationLevel,
 	pub block_size: usize,
 	pub block_restart_interval: usize,
 	pub filter_policy: Option<Arc<dyn FilterPolicy>>,
@@ -429,6 +441,7 @@ impl Default for Options {
 		Self {
 			block_size: 64 * 1024, // 64KB
 			block_restart_interval: 16,
+			isolation_level: IsolationLevel::default(),
 			comparator,
 			internal_comparator,
 			compression_per_level: Vec::new(),
@@ -474,6 +487,12 @@ impl Default for Options {
 impl Options {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// Select the conflict policy before opening the tree.
+	pub const fn with_isolation_level(mut self, level: IsolationLevel) -> Self {
+		self.isolation_level = level;
+		self
 	}
 
 	pub const fn with_block_size(mut self, value: usize) -> Self {
@@ -829,6 +848,13 @@ impl Options {
 	/// address space are checked against it, so that a 32-bit target's limits are tested on any
 	/// host.
 	fn validate_for_pointer_width(&self, pointer_bits: u32) -> Result<()> {
+		if self.isolation_level == IsolationLevel::Serializable
+			&& self.comparator.name() != BytewiseComparator::default().name()
+		{
+			return Err(Error::InvalidArgument(
+				"Serializable isolation requires bytewise ordering".into(),
+			));
+		}
 		// A pool is refused until every part of the engine that asks the file system whether a
 		// database exists goes through it (see `vfs::POOL_FS_PORT_COMPLETE`). Nothing is created
 		// before this, so the refusal leaves nothing behind.

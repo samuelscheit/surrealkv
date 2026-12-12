@@ -1522,7 +1522,8 @@ async fn allocations_per_group(
 			}
 			let window = pipeline.commit_window();
 			let start_seq = live.inner.visible_seq_num.load(Ordering::SeqCst);
-			let mut commit = Box::pin(pipeline.commit(batch, sync, start_seq, window, &[]));
+			let mut commit =
+				Box::pin(pipeline.commit(batch, sync, start_seq, window, Default::default()));
 			assert!(commit.as_mut().poll(cx).is_pending(), "the commit waits for the flusher");
 			commits.push(commit);
 		}
