@@ -8,22 +8,33 @@ use crate::lsm::Tree;
 use crate::test::{collect_transaction_all, collect_transaction_reverse};
 use crate::{Error, LSMIterator, Mode, TreeBuilder};
 
-fn create_temp_directory() -> TempDir {
-	TempDir::new("test").unwrap()
+// Keep the directory alive for exactly as long as its tree. An open WAL
+// descriptor can hide a removed directory until the next rotation.
+struct TestStore {
+	tree: Tree,
+	_dir: TempDir,
 }
 
-// Common setup logic for creating a store
-fn create_store() -> (Tree, TempDir) {
-	let temp_dir = create_temp_directory();
-	let path = temp_dir.path().to_path_buf();
+impl std::ops::Deref for TestStore {
+	type Target = Tree;
 
-	let tree = TreeBuilder::new().with_path(path).build().unwrap();
-	(tree, temp_dir)
+	fn deref(&self) -> &Tree {
+		&self.tree
+	}
+}
+
+fn create_store() -> TestStore {
+	let dir = TempDir::new("test").unwrap();
+	let tree = TreeBuilder::new().with_path(dir.path().to_path_buf()).build().unwrap();
+	TestStore {
+		tree,
+		_dir: dir,
+	}
 }
 
 #[test(tokio::test)]
 async fn basic_transaction() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Define key-value pairs for the test
 	let key1 = Vec::from("foo1");
@@ -64,7 +75,7 @@ async fn basic_transaction() {
 
 #[test(tokio::test)]
 async fn mvcc_snapshot_isolation() {
-	let (store, _) = create_store();
+	let store = create_store();
 
 	let key1 = Vec::from("key1");
 	let key2 = Vec::from("key2");
@@ -126,7 +137,7 @@ async fn mvcc_snapshot_isolation() {
 
 #[test(tokio::test)]
 async fn ryow() {
-	let (store, _) = create_store();
+	let store = create_store();
 
 	let key1 = Vec::from("k1");
 	let key2 = Vec::from("k2");
@@ -164,8 +175,8 @@ async fn ryow() {
 }
 
 // Common setup logic for creating a store
-async fn create_hermitage_store() -> Tree {
-	let (store, _) = create_store();
+async fn create_hermitage_store() -> TestStore {
+	let store = create_store();
 
 	let key1 = Vec::from("k1");
 	let key2 = Vec::from("k2");
@@ -295,7 +306,7 @@ fn require_sync<T: Sync + Send>(_: T) {}
 
 #[test(tokio::test)]
 async fn is_send_sync() {
-	let (db, _) = create_store();
+	let db = create_store();
 
 	let txn = db.begin().unwrap();
 	require_send(txn);
@@ -368,14 +379,14 @@ async fn insert_large_txn_and_get() {
 	let mut rng = make_rng();
 	let txn = store.begin_with_mode(Mode::ReadOnly).unwrap();
 	for _i in 0..ENTRIES {
-		let (key, _) = gen_pair(&mut rng);
-		txn.get(&key).unwrap();
+		let (key, expected) = gen_pair(&mut rng);
+		assert_eq!(txn.get(&key).unwrap(), Some(expected));
 	}
 }
 
 #[test(tokio::test)]
 async fn sdb_delete_record_id_bug() {
-	let (store, _) = create_store();
+	let store = create_store();
 
 	// Define key-value pairs for the test
 	let key1 = Vec::from(&[
@@ -514,7 +525,7 @@ async fn sdb_delete_record_id_bug() {
 
 #[test(tokio::test)]
 async fn transaction_delete_from_index() {
-	let (store, _) = create_store();
+	let store = create_store();
 
 	// Define key-value pairs for the test
 	let key1 = Vec::from("foo1");
@@ -555,7 +566,7 @@ async fn transaction_delete_from_index() {
 
 #[test(tokio::test)]
 async fn test_insert_delete_read_key() {
-	let (store, _) = create_store();
+	let store = create_store();
 
 	// Key-value pair for the test
 	let key = Vec::from("test_key");
@@ -591,7 +602,7 @@ async fn test_insert_delete_read_key() {
 
 #[test(tokio::test)]
 async fn test_range_basic_functionality() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert some initial data
 	{
@@ -619,7 +630,7 @@ async fn test_range_basic_functionality() {
 
 #[test(tokio::test)]
 async fn test_range_with_bounds() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert some initial data
 	{
@@ -655,7 +666,7 @@ async fn test_range_with_bounds() {
 
 #[test(tokio::test)]
 async fn test_range_with_limit() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert test data
 	{
@@ -684,7 +695,7 @@ async fn test_range_with_limit() {
 
 #[test(tokio::test)]
 async fn test_range_read_your_own_writes() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert initial data
 	{
@@ -720,7 +731,7 @@ async fn test_range_read_your_own_writes() {
 
 #[test(tokio::test)]
 async fn test_range_with_deletes() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert initial data
 	{
@@ -753,7 +764,7 @@ async fn test_range_with_deletes() {
 
 #[test(tokio::test)]
 async fn test_range_delete_then_set() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert initial data
 	{
@@ -782,7 +793,7 @@ async fn test_range_delete_then_set() {
 
 #[test(tokio::test)]
 async fn test_range_empty_result() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert data outside the range we'll query
 	{
@@ -803,7 +814,7 @@ async fn test_range_empty_result() {
 
 #[test(tokio::test)]
 async fn test_range_ordering() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert data in non-sequential order
 	{
@@ -831,7 +842,7 @@ async fn test_range_ordering() {
 
 #[test(tokio::test)]
 async fn test_range_boundary_conditions() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert test data
 	{
@@ -866,7 +877,7 @@ async fn test_range_boundary_conditions() {
 
 #[test(tokio::test)]
 async fn test_range_write_sequence_order() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Test that multiple writes to same key show latest value
 	{
@@ -888,7 +899,7 @@ async fn test_range_write_sequence_order() {
 
 #[test(tokio::test)]
 async fn test_keys_method() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert test data
 	{
@@ -972,7 +983,7 @@ async fn test_keys_method() {
 
 #[test(tokio::test)]
 async fn test_range_value_pointer_resolution_bug() {
-	let temp_dir = create_temp_directory();
+	let temp_dir = TempDir::new("test").unwrap();
 
 	let tree = TreeBuilder::new()
 		.with_path(temp_dir.path().to_path_buf())
@@ -1072,7 +1083,7 @@ mod double_ended_iterator_tests {
 
 	#[test(tokio::test)]
 	async fn test_reverse_iteration_basic() {
-		let (store, _temp_dir) = create_store();
+		let store = create_store();
 
 		// Insert test data
 		{
@@ -1107,7 +1118,7 @@ mod double_ended_iterator_tests {
 
 	#[test(tokio::test)]
 	async fn test_reverse_iteration_with_writes() {
-		let (store, _temp_dir) = create_store();
+		let store = create_store();
 
 		// Insert initial data
 		{
@@ -1147,7 +1158,7 @@ mod double_ended_iterator_tests {
 
 	#[test(tokio::test)]
 	async fn test_reverse_iteration_with_deletes() {
-		let (store, _temp_dir) = create_store();
+		let store = create_store();
 
 		// Insert initial data
 		{
@@ -1189,7 +1200,7 @@ mod double_ended_iterator_tests {
 
 	#[test(tokio::test)]
 	async fn test_reverse_iteration_with_soft_deletes() {
-		let (store, _temp_dir) = create_store();
+		let store = create_store();
 
 		// Insert initial data
 		{
@@ -1231,7 +1242,7 @@ mod double_ended_iterator_tests {
 
 	#[test(tokio::test)]
 	async fn test_reverse_iteration_with_limits() {
-		let (store, _temp_dir) = create_store();
+		let store = create_store();
 
 		// Insert test data
 		{
@@ -1267,7 +1278,7 @@ mod double_ended_iterator_tests {
 
 	#[test(tokio::test)]
 	async fn test_reverse_iteration_keys_only() {
-		let (store, _temp_dir) = create_store();
+		let store = create_store();
 
 		// Insert test data
 		{
@@ -1298,7 +1309,7 @@ mod double_ended_iterator_tests {
 
 	#[test(tokio::test)]
 	async fn test_reverse_iteration_mixed_operations() {
-		let (store, _temp_dir) = create_store();
+		let store = create_store();
 
 		// Insert initial data
 		{
@@ -1345,7 +1356,7 @@ mod double_ended_iterator_tests {
 
 	#[test(tokio::test)]
 	async fn test_reverse_iteration_empty_range() {
-		let (store, _temp_dir) = create_store();
+		let store = create_store();
 
 		// Insert data outside the range we'll query
 		{
@@ -1368,7 +1379,7 @@ mod double_ended_iterator_tests {
 
 	#[test(tokio::test)]
 	async fn test_reverse_iteration_consistency_with_forward() {
-		let (store, _temp_dir) = create_store();
+		let store = create_store();
 
 		// Insert test data
 		{
@@ -1415,7 +1426,7 @@ mod savepoint_tests {
 
 	#[test(tokio::test)]
 	async fn multiple_savepoints() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		// Key-value pair for the test
 		let key1 = Vec::from("test_key1");
@@ -1475,7 +1486,7 @@ mod savepoint_tests {
 
 	#[test(tokio::test)]
 	async fn savepoint_rollback_on_updated_key() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let k1 = Vec::from("k1");
 		let value1 = Vec::from("value1");
@@ -1495,7 +1506,7 @@ mod savepoint_tests {
 
 	#[test(tokio::test)]
 	async fn savepoint_rollback_with_range_scan() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let k1 = Vec::from("k1");
 		let value = Vec::from("value1");
@@ -1516,7 +1527,7 @@ mod savepoint_tests {
 
 	#[test(tokio::test)]
 	async fn savepoint_with_deletes() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let k1 = Vec::from("k1");
 		let k2 = Vec::from("k2");
@@ -1546,7 +1557,7 @@ mod savepoint_tests {
 
 	#[test(tokio::test)]
 	async fn savepoint_nested_operations() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let k1 = Vec::from("k1");
 		let k2 = Vec::from("k2");
@@ -1590,7 +1601,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn conflict_when_locked_key_written_by_other_txn() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 		let other = Vec::from("k2");
@@ -1610,7 +1621,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn no_conflict_when_other_txn_writes_unrelated_key() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 		let other = Vec::from("k2");
@@ -1630,7 +1641,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn locked_key_also_written_still_conflicts() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 
@@ -1649,7 +1660,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn check_only_commit_conflicts_on_locked_key() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 
@@ -1666,7 +1677,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn check_only_commit_succeeds_without_concurrent_writer() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 		let value = Vec::from("v1");
@@ -1683,7 +1694,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn reads_match_get_including_ryow() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key1 = Vec::from("k1");
 		let key2 = Vec::from("k2");
@@ -1714,7 +1725,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn plain_get_does_not_register_for_validation() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 		let other = Vec::from("k2");
@@ -1733,7 +1744,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn savepoint_rollback_releases_locks_taken_after_savepoint() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 		let other = Vec::from("k2");
@@ -1754,7 +1765,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn savepoint_rollback_keeps_locks_taken_before_savepoint() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 
@@ -1774,7 +1785,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn rejected_in_read_only_and_write_only_modes() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let mut ro = store.begin_with_mode(Mode::ReadOnly).unwrap();
 		assert!(matches!(ro.get_for_update(b"k1"), Err(Error::TransactionReadOnly)));
@@ -1785,7 +1796,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn failed_check_only_commit_is_terminal() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 
@@ -1804,7 +1815,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn failed_write_commit_is_terminal() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let key = Vec::from("k1");
 		let other = Vec::from("k2");
@@ -1829,7 +1840,7 @@ mod get_for_update_tests {
 
 	#[test(tokio::test)]
 	async fn concurrent_lockers_of_same_key_both_commit() {
-		let (store, _) = create_store();
+		let store = create_store();
 
 		let shared = Vec::from("shared");
 
@@ -1855,7 +1866,7 @@ mod get_for_update_tests {
 	)]
 	#[test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 	async fn cancelled_commit_success_on_retry() {
-		let temp_dir = create_temp_directory();
+		let temp_dir = TempDir::new("test").unwrap();
 		let store = TreeBuilder::new()
 			.with_path(temp_dir.path().to_path_buf())
 			.with_memtable_stall_threshold(2)
@@ -1900,7 +1911,7 @@ mod get_for_update_tests {
 
 #[test(tokio::test)]
 async fn test_soft_delete_basic_functionality() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert initial data
 	{
@@ -1947,7 +1958,7 @@ async fn test_soft_delete_basic_functionality() {
 
 #[test(tokio::test)]
 async fn test_soft_delete_vs_hard_delete() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert initial data
 	{
@@ -1985,7 +1996,7 @@ async fn test_soft_delete_vs_hard_delete() {
 
 #[test(tokio::test)]
 async fn test_soft_delete_in_transaction_write_set() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert initial data
 	{
@@ -2025,7 +2036,7 @@ async fn test_soft_delete_in_transaction_write_set() {
 
 #[test(tokio::test)]
 async fn test_soft_delete_then_reinsert() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert initial data
 	{
@@ -2063,7 +2074,7 @@ async fn test_soft_delete_then_reinsert() {
 
 #[test(tokio::test)]
 async fn test_soft_delete_range_scan_filtering() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert multiple keys
 	{
@@ -2111,7 +2122,7 @@ async fn test_soft_delete_range_scan_filtering() {
 
 #[test(tokio::test)]
 async fn test_soft_delete_mixed_with_other_operations() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert initial data
 	{
@@ -2155,7 +2166,7 @@ async fn test_soft_delete_mixed_with_other_operations() {
 
 #[test(tokio::test)]
 async fn test_soft_delete_rollback() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert initial data
 	{
@@ -2185,7 +2196,7 @@ async fn test_soft_delete_rollback() {
 
 #[test(tokio::test)]
 async fn test_conflict_detection_basic() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	let key = b"conflict_key";
 	let value1 = b"value1";
@@ -2214,7 +2225,7 @@ async fn test_conflict_detection_basic() {
 /// Test that non-overlapping writes don't conflict.
 #[test(tokio::test)]
 async fn test_no_conflict_different_keys() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	let key1 = b"key1";
 	let key2 = b"key2";
@@ -2242,7 +2253,7 @@ async fn test_no_conflict_different_keys() {
 /// (We implement write-write conflict detection, not read-write)
 #[test(tokio::test)]
 async fn test_read_write_no_conflict() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	let key = b"read_write_key";
 	let value1 = b"value1";
@@ -2276,7 +2287,7 @@ async fn test_read_write_no_conflict() {
 /// Test that a transaction that starts after another commits doesn't conflict.
 #[test(tokio::test)]
 async fn test_sequential_no_conflict() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	let key = b"seq_key";
 	let value1 = b"value1";
@@ -2304,7 +2315,7 @@ async fn test_sequential_no_conflict() {
 /// Test conflict detection with multiple keys where only one conflicts.
 #[test(tokio::test)]
 async fn test_partial_overlap_conflict() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	let key1 = b"key1";
 	let key2 = b"key2";
@@ -2337,7 +2348,7 @@ async fn test_partial_overlap_conflict() {
 
 #[test(tokio::test)]
 async fn test_delete_range_basic() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert keys k1, k2, k3, k4, k5
 	let mut tx = store.begin().unwrap();
@@ -2372,7 +2383,7 @@ async fn test_delete_range_basic() {
 /// When iterating forward to "c" and calling prev(), should return "b", not "e"
 #[test(tokio::test)]
 async fn test_direction_switch_forward_to_backward_empty_writeset() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert keys ["a", "b", "c", "d", "e"] via committed transaction
 	{
@@ -2416,7 +2427,7 @@ async fn test_direction_switch_forward_to_backward_empty_writeset() {
 /// When at last element "e" and calling prev(), should return "d"
 #[test(tokio::test)]
 async fn test_direction_switch_forward_to_backward_at_end() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert keys
 	{
@@ -2448,7 +2459,7 @@ async fn test_direction_switch_forward_to_backward_at_end() {
 /// When iterating backward to "c" and calling next(), should return "d"
 #[test(tokio::test)]
 async fn test_direction_switch_backward_to_forward() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert keys
 	{
@@ -2495,7 +2506,7 @@ async fn test_direction_switch_backward_to_forward() {
 /// Tests the complex case where snapshot was advanced past the logical position due to RYOW
 #[test(tokio::test)]
 async fn test_direction_switch_with_ryow() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Commit keys ["a", "c", "e"]
 	{
@@ -2539,7 +2550,7 @@ async fn test_direction_switch_with_ryow() {
 /// Iterate forward, switch to backward, switch to forward again
 #[test(tokio::test)]
 async fn test_multiple_direction_switches() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert keys
 	{
@@ -2590,7 +2601,7 @@ async fn test_multiple_direction_switches() {
 /// Tests that seek() followed by prev() works correctly
 #[test(tokio::test)]
 async fn test_direction_switch_after_seek() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 
 	// Insert keys
 	{
@@ -2622,7 +2633,7 @@ async fn test_direction_switch_after_seek() {
 async fn range_with_options_treats_missing_bounds_as_unbounded() {
 	use crate::ReadOptions;
 
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 	{
 		let mut txn = store.begin().unwrap();
 		for k in [&b"a"[..], b"m1", b"m2", b"z"] {
@@ -2662,7 +2673,7 @@ async fn range_with_options_treats_missing_bounds_as_unbounded() {
 
 #[test(tokio::test)]
 async fn test_transaction_iter_and_scan_api() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 	{
 		let mut txn = store.begin().unwrap();
 		for k in [&b"k1"[..], b"k2", b"k3", b"k4", b"k5"] {
@@ -2721,7 +2732,7 @@ async fn test_transaction_iter_and_scan_api() {
 /// however many share a conflict window, and every write lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn concurrent_disjoint_writers_never_conflict() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 	let store = Arc::new(store);
 	let (tasks, per_task) = (256u32, 64u32);
 	let handles: Vec<_> = (0..tasks)
@@ -2749,7 +2760,7 @@ async fn concurrent_disjoint_writers_never_conflict() {
 /// the counter holds every increment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn concurrent_increments_among_disjoint_writers_lose_no_update() {
-	let (store, _temp_dir) = create_store();
+	let store = create_store();
 	let store = Arc::new(store);
 	let (incrementers, increments) = (16u64, 50u64);
 	let mut handles = Vec::new();
