@@ -768,6 +768,7 @@ impl<W: Write> TableWriter<W> {
 
 		// Write metadata to meta index
 		let meta_key = InternalKey::new(Vec::from(b"meta"), 0, InternalKeyKind::Set);
+		self.meta.validate_encode_limits()?;
 		let meta_value = self.meta.encode();
 		meta_ix_block.add(&meta_key.encode(), &meta_value)?;
 

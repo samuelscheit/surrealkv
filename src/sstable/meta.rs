@@ -260,6 +260,25 @@ impl TableMetadata {
 		buf.to_vec()
 	}
 
+	pub(crate) fn validate_range_deletion_count(count: usize) -> Result<()> {
+		u32::try_from(count).map(|_| ()).map_err(|_| {
+			Error::Other(format!("SSTable range deletion count {count} exceeds u32::MAX"))
+		})
+	}
+
+	pub(crate) fn validate_encode_limits(&self) -> Result<()> {
+		Self::validate_range_deletion_count(self.range_deletions.len())?;
+		for (start, end, _) in &self.range_deletions {
+			u32::try_from(start.len()).map_err(|_| {
+				Error::Other("SSTable range deletion start key exceeds u32::MAX".into())
+			})?;
+			u32::try_from(end.len()).map_err(|_| {
+				Error::Other("SSTable range deletion end key exceeds u32::MAX".into())
+			})?;
+		}
+		Ok(())
+	}
+
 	pub(crate) fn decode(src: &[u8]) -> Result<TableMetadata> {
 		let mut cursor = std::io::Cursor::new(src);
 
@@ -342,5 +361,22 @@ impl TableMetadata {
 			largest_point,
 			range_deletions,
 		})
+	}
+}
+
+#[cfg(test)]
+mod encode_limit_tests {
+	use super::*;
+
+	#[test]
+	fn range_deletion_count_rejects_overflow_past_u32_max() {
+		assert!(TableMetadata::validate_range_deletion_count(0).is_ok());
+		assert!(TableMetadata::validate_range_deletion_count(u32::MAX as usize).is_ok());
+		#[cfg(target_pointer_width = "64")]
+		{
+			let err = TableMetadata::validate_range_deletion_count((u32::MAX as usize) + 1)
+				.unwrap_err();
+			assert!(err.to_string().contains("exceeds u32::MAX"), "unexpected error: {err}");
+		}
 	}
 }

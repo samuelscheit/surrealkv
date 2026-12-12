@@ -776,6 +776,13 @@ impl<W: Write> BlockSink<W> {
 				}
 			};
 		let layout = self.protection.layout();
+		let next_offset = offset
+			.checked_add(payload.len())
+			.and_then(|v| v.checked_add(layout.len()))
+			.ok_or_else(|| {
+				self.failed = true;
+				Error::Other("SSTable block offset overflow".into())
+			})?;
 
 		let written = self
 			.writer
@@ -785,7 +792,7 @@ impl<W: Write> BlockSink<W> {
 			self.failed = true;
 			return Err(e.into());
 		}
-		self.offset = offset + payload.len() + layout.len();
+		self.offset = next_offset;
 		Ok(BlockHandle::new(offset, payload.len()))
 	}
 
@@ -823,12 +830,41 @@ impl<W: Write> BlockSink<W> {
 		footer.checksum = self.protection.checksum_type();
 		let mut buf = [0u8; TABLE_FULL_FOOTER_LENGTH];
 		footer.encode(&mut buf);
+		let next_offset = self.offset.checked_add(TABLE_FULL_FOOTER_LENGTH).ok_or_else(|| {
+			self.failed = true;
+			Error::Other("SSTable footer offset overflow".into())
+		})?;
 		let written = self.writer.write_all(&buf).and_then(|()| self.writer.flush());
 		if let Err(e) = written {
 			self.failed = true;
 			return Err(e.into());
 		}
-		self.offset += TABLE_FULL_FOOTER_LENGTH;
+		self.offset = next_offset;
 		Ok(self.offset)
+	}
+}
+
+#[cfg(test)]
+mod sink_overflow_tests {
+	use std::io::sink;
+
+	use super::*;
+
+	#[test]
+	fn block_sink_rejects_offset_overflow_without_wrapping() {
+		let mut block_sink = BlockSink::new(sink());
+		block_sink.offset = usize::MAX - 4;
+		let err = block_sink
+			.write_block(BlockKind::Data, vec![1, 2, 3, 4], CompressionType::None)
+			.unwrap_err();
+		assert!(err.to_string().contains("offset overflow"), "unexpected error: {err}");
+		assert!(block_sink.failed);
+
+		let mut footer_sink = BlockSink::new(sink());
+		footer_sink.offset = usize::MAX - 4;
+		let footer = Footer::new(BlockHandle::new(0, 0), BlockHandle::new(0, 0));
+		let err = footer_sink.write_footer(&footer).unwrap_err();
+		assert!(err.to_string().contains("offset overflow"), "unexpected error: {err}");
+		assert!(footer_sink.failed);
 	}
 }
