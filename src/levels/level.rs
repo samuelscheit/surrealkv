@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::Arc;
 
 use crate::sstable::table::Table;
@@ -146,27 +146,6 @@ impl Levels {
 
 	pub(crate) fn total_tables(&self) -> usize {
 		self.0.iter().map(|level| level.tables.len()).sum()
-	}
-
-	/// Encodes the levels structure to a writer in a binary format
-	/// Format:
-	/// - Number of levels (u8)
-	/// - For each level:
-	///   - Number of tables (u32, BigEndian)
-	///   - For each table:
-	///     - Table ID (u64, BigEndian)
-	pub(crate) fn encode<W: Write>(&self, writer: &mut W) -> Result<()> {
-		writer.write_all(&[self.0.len() as u8])?;
-
-		for level in &self.0 {
-			writer.write_all(&(level.tables.len() as u32).to_be_bytes())?;
-
-			for table in &level.tables {
-				writer.write_all(&table.id.to_be_bytes())?;
-			}
-		}
-
-		Ok(())
 	}
 
 	/// Decodes the levels structure from a reader in a binary format

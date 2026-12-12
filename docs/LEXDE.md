@@ -22,6 +22,22 @@
   and even a complete copy can reference reclaimed values. A sequence-zero archive
   trades retention space for independence from checkpoint and manifest lifetimes.
 
+## Etappe 0 review invariants (d9d6881f6032)
+
+* `src/transaction.rs:410-425`, `src/snapshot.rs:84-88` and
+  `src/compaction/compactor.rs:263-282`: sample visibility under the same shard
+  lock that publishes the reader. A horizon-first scan must see the registration
+  or precede the sample.
+* `src/lsm.rs:2739-2762` and `src/archive.rs:158-210`: sequence alone cannot
+  distinguish forks. The primary must independently bind every recoverable
+  batch boundary to its SHA-256 chain before WAL append. Confirm only the
+  recovered boundary, including when a group was torn.
+* `src/archive.rs:25-34,119-127,282-318`: require Unix directory sync and
+  persist each new path component through the first existing ancestor.
+* `src/archive.rs:295-311` and `src/wal/recovery.rs:244-254`: avoid building a
+  history-sized restore WAL. Flush staged tables in order and release them
+  before publication. Keep the destination absent on invalid input.
+
 ## Opening the store
 
 ```rust
@@ -49,29 +65,39 @@ with either option enabled. Creating checkpoints remains supported.
 ## Recovery contract
 
 * Start on an empty tree with a dedicated empty archive directory on a native
-  filesystem. Use separate paths. Reopen with the same archive and versioning
-  setting. Encryption and custom orderings are refused. Protect the plaintext
-  backups as carefully as the database.
-* One immutable `.skwal` per flushed group includes the timeline ID, predecessor
-  sequence, length-framed inline WAL batches and a CRC32. Keep all segments and
-  `ARCHIVE_ID`. A group is staged durably in `PENDING`, then the primary WAL and
-  value log are synced, the group is applied and the archive rename is synced
-  before visibility. This forces immediate durability and adds synchronous I/O.
-  An archive failure after apply stops the tree. Reopen it to resolve the
-  outcome against primary recovery. Never assume an I/O error means rollback.
-* Recovery reads only sealed groups. A primary restart reconciles a pending
-  group with the recovered primary sequence and can publish its confirmed
-  prefix. The source checks the chain at open. Space and startup verification
-  grow with archive history. There is no retention or checkpoint rebasing.
+  Unix filesystem that supports directory fsync. New directory entries are
+  synced through the existing ancestor. Use separate paths. Reopen with the
+  same archive and versioning setting. Encryption and custom orderings are
+  refused. Protect the plaintext backups as carefully as the database.
+* Each immutable `.skwal` contains the timeline ID, predecessor sequence and
+  digest, length-framed inline WAL batches, final digest and CRC32. Starting
+  with 32 zero bytes, each batch advances the digest to
+  `SHA-256(previous_digest || inline_WAL_batch)`. The sequence is encoded in
+  the batch. Keep every segment and both stores' `ARCHIVE_ID` files.
+  The new format (`SKVA02`) rejects archives without this chain.
+* Before WAL append, the writer durably stages `PENDING` and atomically records
+  the old boundary and each possible batch end with its digest on the primary.
+  After sync and apply, the primary records only the confirmed boundary. The
+  archive rename is synced before visibility. This forces immediate durability
+  and adds synchronous I/O. A failure after apply stops the tree. Reopen to
+  resolve the outcome. Never assume an I/O error means rollback.
+* Recovery reads only sealed groups. A primary restart uses the recovered
+  sequence to select the expected digest from the primary. It can publish
+  a pending prefix only on an exact match. Chain verification at open and
+  archive space grow with history. There is no retention or checkpoint rebasing.
 * Record `visible_sequence()` at desired recovery boundaries. It is a global
   watermark and can include concurrent commits. Use zero or an exact batch end.
   A sequence in an abandoned allocation, inside a batch or beyond the archive
   fails. Application timestamps may be backdated and are not commit order.
 * `recover_to` is synchronous. Supply compatible options for a fresh path with
-  an existing parent and no archive configured. It stages a manifest and
-  ordinary WAL, then publishes the directory. Open it normally for WAL replay.
-  The restored store is independent. A new archive cannot currently start on
-  a nonempty restored tree.
+  archiving disabled. Missing parents are created. It streams batches into
+  staged SSTables and writes the manifest before publishing the directory.
+  Restored values stay inline so the restore holds no registry of value-log
+  files. Subsequent writes use the configured value log. Replay holds a
+  bounded number of memtables plus the current batch, including a dedicated
+  arena if that batch exceeds the configured size. Opening the
+  restored tree loads ordinary table metadata without replaying the archive.
+  A new archive cannot currently start on a nonempty restored tree.
 
 ## SurrealDB 4.1
 

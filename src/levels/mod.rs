@@ -430,34 +430,72 @@ pub(crate) struct DecodedManifest {
 	pub(crate) snapshots: Vec<SnapshotInfo>,
 }
 
+/// Shared by live manifests, migrations and staged restores. A restore
+/// generates table IDs lazily, without retaining open tables or an ID list.
+pub(crate) fn write_plain_manifest(
+	mut out: impl Write,
+	version: u16,
+	next_table_id: u64,
+	log_number: u64,
+	last_sequence: u64,
+	levels: impl ExactSizeIterator<Item = impl ExactSizeIterator<Item = u64>>,
+	snapshots: &[SnapshotInfo],
+) -> Result<()> {
+	let mut crc = Hasher::new();
+	let mut len = 0u32;
+	let mut flush = |buf: &mut Vec<u8>| -> Result<()> {
+		len = u32::try_from(buf.len())
+			.ok()
+			.and_then(|n| len.checked_add(n))
+			.ok_or_else(|| Error::Other("Manifest exceeds its length field".into()))?;
+		crc.update(buf);
+		out.write_all(buf)?;
+		buf.clear();
+		Ok(())
+	};
+	let mut buf = Vec::new();
+	buf.extend_from_slice(&version.to_be_bytes());
+	buf.extend_from_slice(&next_table_id.to_be_bytes());
+	buf.extend_from_slice(&log_number.to_be_bytes());
+	buf.extend_from_slice(&last_sequence.to_be_bytes());
+	buf.push(levels.len() as u8);
+	for ids in levels {
+		buf.extend_from_slice(&(ids.len() as u32).to_be_bytes());
+		for id in ids {
+			buf.extend_from_slice(&id.to_be_bytes());
+			if buf.len() >= 8192 {
+				flush(&mut buf)?;
+			}
+		}
+	}
+	buf.extend_from_slice(&(snapshots.len() as u32).to_be_bytes());
+	for snapshot in snapshots {
+		let bytes = snapshot.encode()?;
+		buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+		buf.extend_from_slice(&bytes);
+	}
+	flush(&mut buf)?;
+	buf.extend_from_slice(&len.to_be_bytes());
+	buf.extend_from_slice(&mask(crc.finalize()).to_be_bytes());
+	buf.extend_from_slice(&MANIFEST_TRAILER_MAGIC);
+	out.write_all(&buf)?;
+	Ok(())
+}
+
 impl DecodedManifest {
 	/// Encodes the manifest in the layout `write_manifest_to_disk` writes and `decode` reads. Used
 	/// by the migration, which has to rewrite a manifest whose tables it cannot open.
 	pub(crate) fn encode(&self) -> Result<Vec<u8>> {
 		let mut buf = Vec::new();
-		buf.extend_from_slice(&self.version.to_be_bytes());
-		buf.extend_from_slice(&self.next_table_id.to_be_bytes());
-		buf.extend_from_slice(&self.log_number.to_be_bytes());
-		buf.extend_from_slice(&self.last_sequence.to_be_bytes());
-		buf.push(self.level_data.len() as u8);
-		for level in &self.level_data {
-			buf.extend_from_slice(&(level.len() as u32).to_be_bytes());
-			for id in level {
-				buf.extend_from_slice(&id.to_be_bytes());
-			}
-		}
-		buf.extend_from_slice(&(self.snapshots.len() as u32).to_be_bytes());
-		for snapshot in &self.snapshots {
-			let bytes = snapshot.encode()?;
-			buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-			buf.extend_from_slice(&bytes);
-		}
-		// Append the checksum trailer, as `write_manifest_to_disk` does
-		let body_len = buf.len() as u32;
-		let crc = calculate_manifest_crc(&buf);
-		buf.extend_from_slice(&body_len.to_be_bytes());
-		buf.extend_from_slice(&crc.to_be_bytes());
-		buf.extend_from_slice(&MANIFEST_TRAILER_MAGIC);
+		write_plain_manifest(
+			&mut buf,
+			self.version,
+			self.next_table_id,
+			self.log_number,
+			self.last_sequence,
+			self.level_data.iter().map(|ids| ids.iter().copied()),
+			&self.snapshots,
+		)?;
 		Ok(buf)
 	}
 
@@ -1299,32 +1337,15 @@ pub(crate) fn encode_manifest(manifest: &LevelManifest) -> Result<Vec<u8>> {
 	);
 
 	let mut buf = Vec::new();
-
-	// Write header. Every manifest this code writes is of the current version, including one
-	// that was loaded as V1: its tables are all in a layout V1 binaries cannot read in place.
-	let version = manifest.manifest_format_version.max(MANIFEST_FORMAT_VERSION);
-	buf.extend_from_slice(&version.to_be_bytes());
-	buf.extend_from_slice(&next_table_id.to_be_bytes());
-	buf.extend_from_slice(&manifest.log_number.to_be_bytes());
-	buf.extend_from_slice(&manifest.last_sequence.to_be_bytes());
-
-	// Write levels data
-	manifest.levels.encode(&mut buf)?;
-
-	// Write snapshots
-	buf.extend_from_slice(&(manifest.snapshots.len() as u32).to_be_bytes());
-	for snapshot in &manifest.snapshots {
-		let snapshot_bytes = snapshot.encode()?;
-		buf.extend_from_slice(&(snapshot_bytes.len() as u32).to_be_bytes());
-		buf.extend_from_slice(&snapshot_bytes);
-	}
-
-	// Append checksum trailer
-	let body_len = buf.len() as u32;
-	let crc = calculate_manifest_crc(&buf);
-	buf.extend_from_slice(&body_len.to_be_bytes());
-	buf.extend_from_slice(&crc.to_be_bytes());
-	buf.extend_from_slice(&MANIFEST_TRAILER_MAGIC);
+	write_plain_manifest(
+		&mut buf,
+		manifest.manifest_format_version.max(MANIFEST_FORMAT_VERSION),
+		next_table_id,
+		manifest.log_number,
+		manifest.last_sequence,
+		manifest.levels.get_levels().iter().map(|level| level.tables.iter().map(|table| table.id)),
+		&manifest.snapshots,
+	)?;
 
 	// An encrypted database's manifest is sealed here, on every write and under a salt drawn
 	// by this write: a failed write that is tried again seals again, and never reuses a key.

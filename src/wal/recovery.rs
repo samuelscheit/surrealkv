@@ -87,21 +87,8 @@ impl Reporter for DefaultReporter {
 	}
 }
 
-/// Applies `batch` to `current_memtable`, handling the case where it doesn't fit.
-///
-/// On `Error::ArenaFull`:
-/// - If `current_memtable` is already empty, the batch alone exceeds `arena_size` (this happens
-///   when a live commit used the direct-to-L0 path for an oversized batch, see
-///   `CoreInner::write_batch_direct_to_l0_sst`, and a crash then forces WAL replay of that same
-///   batch). A dedicated memtable sized to fit exactly this batch is created and pushed to
-///   `memtables` so recovery can still succeed, instead of failing hard.
-/// - Otherwise, `current_memtable` is pushed to `memtables` as-is and a fresh,
-///   `arena_size`-capacity memtable is created and the batch retried on it; if the batch still
-///   doesn't fit on a fresh, empty memtable, the oversized-memtable fallback above is applied to it
-///   instead.
-///
-/// Returns the memtable that should keep receiving subsequent batches for this segment
-/// (either `current_memtable` unchanged, or a fresh `arena_size`-capacity replacement).
+/// WAL open retains the completed tables with their segment tags. Archive
+/// restore instead writes each one immediately, using the same arena policy.
 pub(crate) fn apply_batch_with_oversized_fallback(
 	current_memtable: Arc<MemTable>,
 	batch: &Batch,
@@ -109,36 +96,35 @@ pub(crate) fn apply_batch_with_oversized_fallback(
 	segment_id: u64,
 	memtables: &mut Vec<(Arc<MemTable>, bool, u64)>,
 ) -> Result<Arc<MemTable>> {
-	match current_memtable.add(batch) {
-		Ok(()) => Ok(current_memtable),
-		Err(Error::ArenaFull) => {
-			if current_memtable.is_empty() {
-				let needed = oversized_arena_size(batch)?;
-				let oversized = Arc::new(MemTable::new(needed));
-				oversized.add(batch)?;
-				memtables.push((oversized, true, segment_id));
-				return Ok(Arc::new(MemTable::new(arena_size)));
-			}
+	let mut current = current_memtable;
+	replay_batch(&mut current, batch, arena_size, |table, oversized| {
+		memtables.push((table, oversized, segment_id));
+		Ok(())
+	})?;
+	Ok(current)
+}
 
-			tracing::warn!(
-				"WAL segment #{:020} exceeds single memtable capacity, splitting",
-				segment_id
-			);
-			memtables.push((Arc::clone(&current_memtable), false, segment_id));
-			let fresh = Arc::new(MemTable::new(arena_size));
-			match fresh.add(batch) {
-				Ok(()) => Ok(fresh),
-				Err(Error::ArenaFull) => {
-					let needed = oversized_arena_size(batch)?;
-					let oversized = Arc::new(MemTable::new(needed));
-					oversized.add(batch)?;
-					memtables.push((oversized, true, segment_id));
-					Ok(Arc::new(MemTable::new(arena_size)))
-				}
-				Err(e) => Err(e),
+/// Retry a batch on a fresh arena only if the previous one was nonempty.
+/// A batch too big even then gets its own arena and is emitted immediately.
+pub(crate) fn replay_batch(
+	current: &mut Arc<MemTable>,
+	batch: &Batch,
+	arena_size: usize,
+	mut emit: impl FnMut(Arc<MemTable>, bool) -> Result<()>,
+) -> Result<()> {
+	loop {
+		match current.add(batch) {
+			Err(Error::ArenaFull) if current.is_empty() => {
+				let oversized = Arc::new(MemTable::new(oversized_arena_size(batch)?));
+				oversized.add(batch)?;
+				return emit(oversized, true);
 			}
+			Err(Error::ArenaFull) => {
+				let full = std::mem::replace(current, Arc::new(MemTable::new(arena_size)));
+				emit(full, false)?;
+			}
+			result => return result,
 		}
-		Err(e) => Err(e),
 	}
 }
 

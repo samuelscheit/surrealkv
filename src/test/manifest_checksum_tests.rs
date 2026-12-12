@@ -334,3 +334,25 @@ async fn test_stale_manifest_temp_files_swept_on_open() {
 	assert!(!sfs::exists(&stale_temp2), "stale_temp2 was not swept");
 	assert!(sfs::exists(&keep_file), "keep_file was unexpectedly deleted");
 }
+
+#[test]
+fn streamed_manifest_checksums_cover_multiple_chunks_and_levels() {
+	let manifest = DecodedManifest {
+		version: MANIFEST_FORMAT_VERSION,
+		next_table_id: 4097,
+		log_number: 39,
+		last_sequence: 12345,
+		level_data: vec![(1025..=4096).rev().collect(), vec![], (1..=1024).collect()],
+		snapshots: vec![SnapshotInfo {
+			seq_num: 180,
+			created_at: 20,
+		}],
+	};
+	let mut encoded = manifest.encode().unwrap();
+	let restored = DecodedManifest::decode(encoded.clone()).unwrap();
+	assert_eq!(restored.level_data, manifest.level_data);
+	assert_eq!(restored.snapshots[0].seq_num, 180);
+	assert_eq!(restored.last_sequence, 12345);
+	encoded[9000] ^= 1;
+	assert!(DecodedManifest::decode(encoded).is_err());
+}

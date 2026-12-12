@@ -495,7 +495,7 @@ impl Options {
 	}
 
 	/// Archive every applied commit group before acknowledging it. Start on
-	/// an empty native, unencrypted tree. Reopen with this same directory.
+	/// an empty, unencrypted tree on Unix with directory fsync. Reopen with this same directory.
 	/// Forces immediate durability even for eventual transactions.
 	pub fn with_wal_archive(mut self, directory: impl Into<PathBuf>) -> Self {
 		self.wal_archive = Some(directory.into());

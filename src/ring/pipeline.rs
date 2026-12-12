@@ -1577,9 +1577,12 @@ impl CommitPipeline {
 		let archive = self.inner.archive.get();
 		let sync = sync || archive.is_some();
 		let previous = self.inner.visible_seq_num.load(Ordering::Acquire);
-		if let Some(archive) = archive {
-			archive.stage(previous, batches, self.inner.opts.enable_versioning).await?;
-		}
+		let staged = match archive {
+			Some(archive) => {
+				Some(archive.stage(previous, batches, self.inner.opts.enable_versioning).await?)
+			}
+			None => None,
+		};
 
 		// 1. Process batches: separate large values to VLog if enabled (WiscKey WAL bypass)
 		// and encode for WAL
@@ -1815,8 +1818,8 @@ impl CommitPipeline {
 
 		// An archive error after apply follows the stopped-database path.
 		// No later group may publish ahead of this group.
-		if let Some(archive) = archive {
-			archive.finish(previous).await?;
+		if let Some(group) = staged {
+			group.finish().await?;
 		}
 
 		Ok(())

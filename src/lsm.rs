@@ -3622,8 +3622,12 @@ impl Tree {
 	/// Creates all required directory structure for the LSM tree
 	pub(crate) fn create_directory_structure(opts: &Options) -> Result<()> {
 		let fs = &*opts.fs;
-		// Create base directory
-		fs.create_dir_all(&opts.path)?;
+		// A new archived primary must be reachable after a crash as well.
+		if opts.wal_archive.is_some() {
+			crate::archive::create_durable_dir(fs, &opts.path)?;
+		} else {
+			fs.create_dir_all(&opts.path)?;
+		}
 
 		// Create all subdirectories
 		fs.create_dir_all(&opts.sstable_dir())?;

@@ -266,12 +266,8 @@ impl Compactor {
 	/// publication that comes between the two reads then raises the visible sequence number
 	/// only after the horizon was fixed: a snapshot registered by then is in the list, and one
 	/// registered later was taken from a visible sequence number that is the horizon or above.
-	/// A transaction takes its sequence number before it registers it, so one that does so
-	/// between the two reads can still be missed. It must be the visible sequence number and
-	/// never the log sequence number, which runs ahead of publication. A restore can lower the
-	/// visible sequence number, which only makes a compaction keep more.
-	///
-	/// Any snapshots created during compaction will be handled by the next compaction.
+	/// Readers sample visibility under their registration shard's write lock.
+	/// Use the visible sequence, never the log sequence, which runs ahead of publication.
 	fn read_horizon_and_snapshots(&self) -> (u64, Vec<u64>) {
 		let horizon = self.options.visible_seq_num.load(Ordering::Acquire);
 		#[cfg(test)]

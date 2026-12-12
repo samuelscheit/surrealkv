@@ -1,4 +1,4 @@
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(unix)]
 #![allow(clippy::disallowed_methods, reason = "native filesystem crash and corruption fixtures")]
 
 use std::path::Path;
@@ -279,4 +279,131 @@ async fn failed_publication_stops_writes_until_primary_recovery_confirms_the_gro
 		assert_eq!(t.get(b"later").unwrap(), None);
 		tree.close().await.unwrap();
 	}
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+	std::fs::create_dir(to).unwrap();
+	for entry in std::fs::read_dir(from).unwrap() {
+		let entry = entry.unwrap();
+		let dest = to.join(entry.file_name());
+		if entry.file_type().unwrap().is_dir() {
+			copy_tree(&entry.path(), &dest);
+		} else {
+			std::fs::copy(entry.path(), dest).unwrap();
+		}
+	}
+}
+
+#[tokio::test]
+async fn equal_length_forks_fail_for_sealed_and_pending_groups() {
+	let root = tempfile::tempdir().unwrap();
+	let path = |name| root.path().join(name);
+	let a = options(&path("a")).with_wal_archive(path("archive-a"));
+	let b = options(&path("b")).with_wal_archive(path("archive-b"));
+	let db = TreeBuilder::with_options(a.clone()).build().unwrap();
+	let mut txn = db.begin().unwrap();
+	txn.set_at(b"k", b"common", 1).unwrap();
+	txn.commit().await.unwrap();
+	db.close().await.unwrap();
+	copy_tree(&a.path, &b.path);
+	copy_tree(&path("archive-a"), &path("archive-b"));
+	for (opts, value) in [(a.clone(), 42), (b.clone(), 43)] {
+		let db = TreeBuilder::with_options(opts).build().unwrap();
+		let mut txn = db.begin().unwrap();
+		txn.set_at(b"k", vec![value; 4096], 2).unwrap();
+		txn.commit().await.unwrap();
+		assert_eq!(db.visible_sequence(), 2);
+		db.close().await.unwrap();
+	}
+	let wrong = a.clone().with_wal_archive(path("archive-b"));
+	assert!(TreeBuilder::with_options(wrong.clone()).build().is_err());
+	let pending = path("archive-b/PENDING");
+	std::fs::rename(path("archive-b/00000000000000000001.skwal"), &pending).unwrap();
+	assert!(TreeBuilder::with_options(wrong.clone()).build().is_err());
+	assert!(pending.exists());
+	// Identical final batches cannot hide an earlier fork. Also reject a
+	// splice of two individually valid segments on independent restore.
+	for opts in [a.clone(), b] {
+		let db = TreeBuilder::with_options(opts).build().unwrap();
+		let mut txn = db.begin().unwrap();
+		txn.set_at(b"suffix", b"same", 3).unwrap();
+		txn.commit().await.unwrap();
+		db.close().await.unwrap();
+	}
+	assert!(TreeBuilder::with_options(wrong).build().is_err());
+	let suffix = "00000000000000000002.skwal";
+	std::fs::copy(path("archive-a").join(suffix), path("archive-b").join(suffix)).unwrap();
+	assert!(recover_to(path("archive-b"), options(&path("spliced")), 3).is_err());
+	assert!(!path("spliced").exists());
+	let db = TreeBuilder::with_options(a).build().unwrap();
+	assert_eq!(db.begin().unwrap().get(b"k").unwrap(), Some(vec![42; 4096]));
+	db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn restore_flushes_small_arenas_before_open_and_preserves_a_prefix() {
+	let root = tempfile::tempdir().unwrap();
+	let archive = root.path().join("archive");
+	let db =
+		TreeBuilder::with_options(options(&root.path().join("live")).with_wal_archive(&archive))
+			.build()
+			.unwrap();
+	let value = |i: u8| {
+		let len = if i == 15 {
+			32_000
+		} else {
+			1024
+		};
+		vec![i; len]
+	};
+	for i in 0..32u8 {
+		let mut txn = db.begin().unwrap();
+		txn.set_at(&[i], value(i), 10).unwrap();
+		txn.set_at(b"k", vec![i], 20 + u64::from(i)).unwrap();
+		txn.commit().await.unwrap();
+	}
+	db.close().await.unwrap();
+	let out = options(&root.path().join("restored")).with_max_memtable_size(4096);
+	recover_to(&archive, out.clone(), 60).unwrap();
+	assert!(std::fs::read_dir(out.path.join("sstables")).unwrap().count() > 2);
+	assert_eq!(std::fs::read_dir(out.path.join("vlog")).unwrap().count(), 0);
+	let db = TreeBuilder::with_options(out.clone()).build().unwrap();
+	assert_eq!(db.recovery_report().records_replayed, 0);
+	assert_eq!(db.visible_sequence(), 60);
+	let txn = db.begin().unwrap();
+	for i in 0..32u8 {
+		let expected = (i < 30).then(|| value(i));
+		assert_eq!(txn.get(&[i]).unwrap(), expected);
+	}
+	assert_eq!(txn.get(b"k").unwrap(), Some(vec![29]));
+	assert_eq!(txn.get_at(b"k", 25).unwrap(), Some(vec![5]));
+	drop(txn);
+	let mut next = db.begin().unwrap();
+	next.set(b"continued", vec![7; 128]).unwrap();
+	next.commit().await.unwrap();
+	assert_eq!(db.visible_sequence(), 61);
+	db.close().await.unwrap();
+	let db = TreeBuilder::with_options(out).build().unwrap();
+	let txn = db.begin().unwrap();
+	assert_eq!(txn.get(b"continued").unwrap(), Some(vec![7; 128]));
+	assert_eq!(txn.get(&[15]).unwrap(), Some(value(15)));
+	drop(txn);
+	db.close().await.unwrap();
+
+	// A bad digest with a valid CRC after many flushes must not publish
+	// even the earlier tables, or leave them behind in staging.
+	let last = archive.join("00000000000000000058.skwal");
+	let mut bytes = std::fs::read(&last).unwrap();
+	bytes.truncate(bytes.len() - 4);
+	*bytes.last_mut().unwrap() ^= 1;
+	bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+	std::fs::write(last, bytes).unwrap();
+	let bad = options(&root.path().join("bad")).with_max_memtable_size(4096);
+	assert!(recover_to(&archive, bad.clone(), 60).is_err());
+	assert!(!bad.path.exists());
+	assert!(!std::fs::read_dir(root.path()).unwrap().any(|e| e
+		.unwrap()
+		.file_name()
+		.to_string_lossy()
+		.starts_with(".skv-restore-")));
 }
